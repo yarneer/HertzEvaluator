@@ -666,6 +666,100 @@ mod tests {
         );
     }
 
+    /// Re-saving the same scorecard must not grow the log.
+    ///
+    /// A gate re-scores on every run, so an append per repeat grows the store
+    /// without bound. `register` and `approve` already return early on a
+    /// repeat; this pins the same behaviour for scorecards, and pins that a
+    /// *different* scorecard under one name still records the overwrite.
+    #[test]
+    fn re_saving_one_scorecard_appends_nothing() {
+        let path = temp_store("idempotent-scorecard");
+        let (_, _, pinned) = scoring_case();
+        let passing = score_run(&passing_run(), std::slice::from_ref(&pinned));
+        let failing = score_run(
+            &RecordedRun::new(
+                "No result was recorded.",
+                ["search", "report"],
+                ["plan", "search", "report", "finish"],
+                Duration::from_millis(80),
+            ),
+            std::slice::from_ref(&pinned),
+        );
+
+        let mut store = FileStore::open(&path).unwrap();
+        store.save_scorecard("baseline", &passing).unwrap();
+        let after_first = fs::metadata(path.join("store.bin")).unwrap().len();
+        store.save_scorecard("baseline", &passing).unwrap();
+        store.save_scorecard("baseline", &passing).unwrap();
+        let after_repeats = fs::metadata(path.join("store.bin")).unwrap().len();
+        assert_eq!(after_repeats, after_first, "a repeat appended to the log");
+
+        // A different scorecard under the same name is an overwrite, so it does
+        // record, and a reopen must see the newer one.
+        store.save_scorecard("baseline", &failing).unwrap();
+        let after_overwrite = fs::metadata(path.join("store.bin")).unwrap().len();
+        assert!(
+            after_overwrite > after_first,
+            "an overwrite appended nothing"
+        );
+        drop(store);
+
+        let reopened = FileStore::open(&path).unwrap();
+        assert_eq!(reopened.load_scorecard("baseline"), Ok(failing));
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Registered ids are listable, in an order that does not move.
+    ///
+    /// Without this a consumer re-registers a byte-identical case to recover
+    /// its id. The digest order is also what makes a gate's case order
+    /// deterministic, which `prod()` cannot give because it is a `HashSet`.
+    #[test]
+    fn registered_cases_are_listable_in_a_stable_order() {
+        let path = temp_store("enumerate");
+        let wordings = [
+            "Evaluate the first run.",
+            "Evaluate the second run.",
+            "Evaluate the third run.",
+        ];
+
+        let (ids, listed) = {
+            let mut store = FileStore::open(&path).unwrap();
+            assert!(store.registered().is_empty(), "a fresh store listed cases");
+            let ids: Vec<CaseId> = wordings
+                .iter()
+                .map(|wording| store.register(Case::new(*wording, ["recorded."])).unwrap())
+                .collect();
+            let listed = store.registered();
+            // Repeating the call must not reorder it.
+            assert_eq!(listed, store.registered());
+            (ids, listed)
+        };
+
+        let mut expected = ids.clone();
+        expected.sort_unstable_by_key(|id| id.digest());
+        assert_eq!(listed, expected);
+
+        // The order survives a reopen, and every listed id loads.
+        let reopened = FileStore::open(&path).unwrap();
+        assert_eq!(reopened.registered(), expected);
+        for id in reopened.registered() {
+            assert!(reopened.load(&id).is_ok());
+        }
+
+        // The in-memory backend lists the same thing.
+        let mut memory = InMemoryStore::new();
+        for wording in wordings {
+            memory.register(Case::new(wording, ["recorded."])).unwrap();
+        }
+        assert_eq!(memory.registered(), expected);
+
+        drop(reopened);
+        fs::remove_dir_all(path).unwrap();
+    }
+
     fn temp_store(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "hertz-evaluator-{name}-{}-{}",

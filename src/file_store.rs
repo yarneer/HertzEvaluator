@@ -1,6 +1,6 @@
 use crate::{
-    score::restore_scorecard, Case, CaseId, CasePromotion, CaseStore, CheckKind, CheckOutcome,
-    Scorecard, ScorecardStore, StoreError,
+    score::restore_scorecard, store::sorted_ids, Case, CaseId, CasePromotion, CaseStore, CheckKind,
+    CheckOutcome, Scorecard, ScorecardStore, StoreError,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -154,6 +154,10 @@ impl CaseStore for FileStore {
     fn load(&self, id: &CaseId) -> Result<Case, StoreError> {
         self.cases.get(id).cloned().ok_or(StoreError::NotFound(*id))
     }
+
+    fn registered(&self) -> Vec<CaseId> {
+        sorted_ids(self.cases.keys())
+    }
 }
 
 impl CasePromotion for FileStore {
@@ -192,6 +196,20 @@ impl CasePromotion for FileStore {
 
 impl ScorecardStore for FileStore {
     fn save_scorecard(&mut self, name: &str, scorecard: &Scorecard) -> Result<(), StoreError> {
+        // Saving a scorecard that is already stored under this name appends
+        // nothing, the same way `register` and `approve` already return early
+        // on a repeat. Without this the log grows on every re-score, and a gate
+        // re-scores on every run: the experiment measured 884 bytes per repeat
+        // of a 13-case suite, with no reclaim. A *different* scorecard under the
+        // same name still appends, because replay takes the last record, which
+        // is how an overwrite works.
+        //
+        // `InMemoryStore` needs no such guard: inserting an equal value into
+        // its map is already a no-op, so the two backends stay in step.
+        if self.scorecards.get(name) == Some(scorecard) {
+            return Ok(());
+        }
+
         let mut record = vec![SCORECARD];
         encode_string(&mut record, name);
         encode_u64(&mut record, scorecard.cases().len())?;
