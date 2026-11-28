@@ -12,6 +12,27 @@ pub trait CaseStore {
 
     /// Loads the exact case addressed by `id`.
     fn load(&self, id: &CaseId) -> Result<Case, StoreError>;
+
+    /// Returns every registered case id, ordered by digest.
+    ///
+    /// Without this a consumer cannot see what a store holds: it has to
+    /// re-register a byte-identical case to recover its id, or keep a list of
+    /// ids outside the store. A gate needs the list to pin what it scores.
+    ///
+    /// The order is the digest order, not insertion order, and it is stable
+    /// across calls and across reopens, so a caller gets a deterministic case
+    /// order without sorting. [`CasePromotion::prod`] returns a
+    /// [`HashSet`](std::collections::HashSet) and therefore does not: a caller
+    /// that scores the promoted set must sort it to get a deterministic
+    /// scorecard order.
+    fn registered(&self) -> Vec<CaseId>;
+}
+
+/// Case ids in digest order, the stable order [`CaseStore::registered`] promises.
+pub(crate) fn sorted_ids<'a>(ids: impl Iterator<Item = &'a CaseId>) -> Vec<CaseId> {
+    let mut ids: Vec<CaseId> = ids.copied().collect();
+    ids.sort_unstable_by_key(|id| id.digest());
+    ids
 }
 
 /// Storage operations for named deterministic scorecards.
@@ -83,6 +104,10 @@ impl CaseStore for InMemoryStore {
                 Ok(id)
             }
         }
+    }
+
+    fn registered(&self) -> Vec<CaseId> {
+        sorted_ids(self.cases.keys())
     }
 
     fn load(&self, id: &CaseId) -> Result<Case, StoreError> {
