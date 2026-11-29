@@ -3,9 +3,9 @@ mod common;
 use common::read_fixture;
 use hertz_evaluator::{
     score_run, Case, CaseStore, CheckKind, CheckOutcome, InMemoryStore, Pin, PinPromotion,
-    PinStore, PinnedCase, Scorecard,
+    PinStore, PinnedCase, RecordedRun, Scorecard,
 };
-use std::{process::ExitCode, time::Duration, time::Instant};
+use std::{hint::black_box, process::ExitCode, time::Duration, time::Instant};
 
 const FIXTURES: [(&str, Option<CheckKind>); 5] = [
     ("pass.run", None),
@@ -16,10 +16,10 @@ const FIXTURES: [(&str, Option<CheckKind>); 5] = [
 ];
 
 fn main() -> ExitCode {
-    let result = if std::env::args().nth(1).as_deref() == Some("--bench-1000") {
-        bench_1000()
-    } else {
-        demonstrate()
+    let result = match std::env::args().nth(1).as_deref() {
+        Some("--bench-1000") => bench_1000(),
+        Some("--bench-runs-10k") => bench_runs_10k(),
+        _ => demonstrate(),
     };
 
     match result {
@@ -65,6 +65,27 @@ fn demonstrate() -> Result<String, String> {
     }
     output.push_str(&format!("prod after: {}\n", store.prod().len()));
     Ok(output)
+}
+
+fn bench_runs_10k() -> Result<String, String> {
+    const RUNS: usize = 10_000;
+    let started = Instant::now();
+    for index in 0..RUNS {
+        black_box(
+            RecordedRun::new(
+                format!("Recorded run number {index} completed."),
+                ["search", "report"],
+                ["plan", "search", "report", "finish"],
+                Duration::from_millis(index as u64),
+            )
+            .id(),
+        );
+    }
+    Ok(format!(
+        "constructed {} recorded runs in {:.3?}\n",
+        RUNS,
+        started.elapsed()
+    ))
 }
 
 fn bench_1000() -> Result<String, String> {

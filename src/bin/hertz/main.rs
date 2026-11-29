@@ -179,6 +179,7 @@ fn execute(
                 Some(store),
                 Outcome::Scored {
                     scorecard,
+                    run: run.id(),
                     saved: save,
                 },
             ))
