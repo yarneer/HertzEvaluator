@@ -20,7 +20,7 @@ Version `0.1.0`, `publish = false`. One dependency, `sha2`. Ships a library and
 a `hertz` binary for CI harnesses.
 
 ```bash
-cargo test                                # 130 tests: library, binary, integration
+cargo test                                # 137 tests: library, binary, integration
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
@@ -112,11 +112,12 @@ which fails, and a false failure is indistinguishable from a real one.
 
 ### Re-baselining
 
-Nothing content-addresses a recorded run, so a saved scorecard is not a
+A recorded run has an address, and the `score` report prints it as `run`. The
+store does not keep the run yet, so a saved scorecard is still not a
 self-sufficient baseline. After any requirement edit the two scorecards were
 judged against different pins and `compare` reports `2`. Repair it by re-scoring
-the baseline's recorded run under the new pins, which is why the harness has to
-keep those bytes:
+the baseline's recorded run under the new pins, which is why the harness still
+has to keep those bytes:
 
 ```bash
 hertz score --store .hertz --run baseline.run --save baseline
@@ -173,7 +174,10 @@ match report.outcome() {
 `CaseId` is `case-v1-sha256:<hex>` over the wording and the required facts.
 `PinId` is `pin-v1-sha256:<hex>` over the case's digest and the three remaining
 requirements, so a pin address transitively covers the reviewed text without
-reopening the frozen `case-v1` encoding.
+reopening the frozen `case-v1` encoding. `RunId` is `run-v1-sha256:<hex>` over
+a recorded run's output, tool names, trajectory steps and elapsed time. A
+`RecordedRun` computes its own address when it is constructed, and `id()`
+returns it.
 
 - The same content registers to the same id, and registering it again writes
   nothing.
@@ -184,7 +188,7 @@ reopening the frozen `case-v1` encoding.
   requirement is all-of and means the same thing. That is a false incomparable
   in the safe direction, and it keeps the accessors returning what was
   registered.
-- Both encodings are frozen. Any change takes a new version.
+- All three encodings are frozen. Any change takes a new version.
 
 ## The four deterministic checks
 

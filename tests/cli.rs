@@ -166,8 +166,30 @@ const MISSING_A_TOOL: &str = "hertz-run-v1\n\
                               step=search\n\
                               elapsed_ms=80\n";
 
+/// The address of `examples/fixtures/pass.run` under the documented `run-v1`
+/// encoding, derived independently of the implementation.
+const PASS_RUN: &str =
+    "run-v1-sha256:92f77bf4f248bcdfa09b7f53fe9eafdb6e0133bda146b8855aa63ff9aacdbf76";
+
 fn path(path: &Path) -> &str {
     path.to_str().expect("a UTF-8 temporary path")
+}
+
+fn fixture_path(name: &str) -> String {
+    format!("{}/examples/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn approve_the_pass_pin(harness: &Harness) {
+    harness.approved_pin(&[
+        "--tool",
+        "search",
+        "--tool",
+        "report",
+        "--step",
+        "plan",
+        "--latency-ms",
+        "100",
+    ]);
 }
 
 #[test]
@@ -329,7 +351,7 @@ fn editing_a_requirement_exits_two_and_re_scoring_the_recorded_run_repairs_it() 
     );
 
     // The documented repair: re-score the baseline's recorded run under the new
-    // pin. Nothing content-addresses a recorded run, so this is the only one.
+    // pin. The store does not keep the run yet, so this is the only one.
     harness.hertz(&["score", "--run", path(&run), "--save", "baseline"]);
     let repaired = harness.hertz(&[
         "compare",
@@ -489,4 +511,53 @@ fn a_store_written_by_the_binary_reopens_across_processes() {
     assert_eq!(demoted.code, 0);
     assert!(harness.hertz(&["list", "--prod"]).says(r#""pins":[]"#));
     assert!(harness.hertz(&["list"]).says(&pin));
+}
+
+#[test]
+fn the_score_report_carries_the_run_address_and_the_same_file_scores_to_the_same_address() {
+    let harness = Harness::new("run-address");
+    approve_the_pass_pin(&harness);
+    let run = fixture_path("pass.run");
+
+    for _ in 0..2 {
+        let scored = harness.hertz(&["score", "--run", &run, "--save", "a"]);
+        assert_eq!(scored.code, 0, "{}", scored.stdout);
+        assert_eq!(scored.field("run"), PASS_RUN, "{}", scored.stdout);
+    }
+}
+
+#[test]
+fn a_run_that_differs_in_one_byte_has_a_different_address() {
+    let harness = Harness::new("run-address-edit");
+    approve_the_pass_pin(&harness);
+    let pass_run = fs::read_to_string(fixture_path("pass.run")).unwrap();
+    let other = harness.file(
+        "other.run",
+        &pass_run.replace("elapsed_ms=80", "elapsed_ms=81"),
+    );
+
+    let scored = harness.hertz(&["score", "--run", path(&other)]);
+    assert_eq!(scored.code, 0, "{}", scored.stdout);
+    assert_eq!(
+        scored.field("run"),
+        "run-v1-sha256:a0d58ff162118fddc9ad9d8bd656779e0b3e1cd6d0b8ed7145dd2d734e062b9f",
+        "{}",
+        scored.stdout
+    );
+}
+
+#[test]
+fn a_failing_run_still_reports_its_address() {
+    let harness = Harness::new("run-address-fail");
+    approve_the_pass_pin(&harness);
+    let run = fixture_path("fail_tool.run");
+
+    let scored = harness.hertz(&["score", "--run", &run]);
+    assert_eq!(scored.code, 4, "{}", scored.stdout);
+    assert_eq!(
+        scored.field("run"),
+        "run-v1-sha256:bf28e2b01a37759ceb4681e5b967c7c5bafe02ae3dee1159b0790ca271f5a82a",
+        "{}",
+        scored.stdout
+    );
 }

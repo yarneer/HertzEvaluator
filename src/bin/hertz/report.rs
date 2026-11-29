@@ -7,7 +7,7 @@ use crate::{
 };
 use hertz_evaluator::{
     Approval, Case, CaseId, CaseStore, CheckKind, CheckOutcome, ComparisonOutcome,
-    ComparisonReport, FileStore, Incomparability, Pin, PinId, PinStore, Scorecard,
+    ComparisonReport, FileStore, Incomparability, Pin, PinId, PinStore, RunId, Scorecard,
 };
 use std::io::{self, Write};
 
@@ -43,6 +43,7 @@ pub(crate) enum Outcome {
     },
     Scored {
         scorecard: Scorecard,
+        run: RunId,
         saved: Option<String>,
     },
     Compared {
@@ -145,11 +146,16 @@ impl Outcome {
                     item.boolean("approved", listing.approved)
                 })?;
             }
-            Self::Scored { scorecard, saved } => {
+            Self::Scored {
+                scorecard,
+                run,
+                saved,
+            } => {
                 object.boolean("passed", scorecard.passed())?;
                 object.number("evaluated_checks", scorecard.evaluated_checks() as u64)?;
                 object.number("passed_checks", scorecard.passed_checks() as u64)?;
                 object.number("failed_checks", scorecard.failed_checks() as u64)?;
+                object.text("run", &run.to_string())?;
                 object.optional_text("saved", saved.as_deref())?;
                 object.objects("scores", scorecard.cases(), |item, case| {
                     item.text("pin", &case.pin_id().to_string())?;
@@ -523,8 +529,9 @@ A recorded run file is hertz-run-v1. An unknown key is refused:
   step=plan
   elapsed_ms=80
 
-Re-baselining. Nothing content-addresses a recorded run, so a saved scorecard
-is not a self-sufficient baseline. After any requirement edit, re-score the
+Re-baselining. A recorded run has an address, and the score report prints it
+as the run field. The store does not keep the run yet, so a saved scorecard is
+still not a self-sufficient baseline. After any requirement edit, re-score the
 baseline's recorded run under the new pins:
 
   hertz score --run baseline.run --save baseline
@@ -866,6 +873,7 @@ mod tests {
                 "score-passed",
                 Outcome::Scored {
                     scorecard: passed.clone(),
+                    run: passing().id(),
                     saved: Some("baseline".to_owned()),
                 },
             ),
@@ -873,6 +881,7 @@ mod tests {
                 "score-checkfailed",
                 Outcome::Scored {
                     scorecard: failed.clone(),
+                    run: failing().id(),
                     saved: None,
                 },
             ),
@@ -880,6 +889,7 @@ mod tests {
                 "score-noevidence",
                 Outcome::Scored {
                     scorecard: nothing.clone(),
+                    run: passing().id(),
                     saved: None,
                 },
             ),
@@ -959,9 +969,10 @@ mod tests {
     }
 
     /// The exact report bytes for every state, so renaming a field, reordering
-    /// one or dropping one cannot pass. The ids are interpolated from the
-    /// values under test rather than written out: the digests are frozen by the
-    /// library's own encoding tests, and what this pins is the report.
+    /// one or dropping one cannot pass. The pin and case ids are interpolated
+    /// from the values under test rather than written out: the digests are
+    /// frozen by the library's own encoding tests, and what this pins is the
+    /// report.
     /// The golden table interpolates the version, so it cannot catch a wrong
     /// one. This can.
     #[test]
@@ -977,6 +988,7 @@ mod tests {
         // Not only on `version`: a scorecard's provenance is the point.
         let scored = json(&Outcome::Scored {
             scorecard: score(&["search"], &[], None, &passing()),
+            run: passing().id(),
             saved: None,
         });
         assert!(
@@ -1056,19 +1068,19 @@ mod tests {
             (
                 "score-passed",
                 format!(
-                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"score","status":"Passed","code":0,"passed":true,"evaluated_checks":3,"passed_checks":3,"failed_checks":0,"saved":"baseline","scores":[{{"pin":"{pin}","case":"{case}","passed":true,"checks":{{"RequiredFacts":"Passed","RequiredTools":"Passed","Trajectory":"NotEvaluated","Latency":"Passed"}}}}]}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"score","status":"Passed","code":0,"passed":true,"evaluated_checks":3,"passed_checks":3,"failed_checks":0,"run":"run-v1-sha256:07548d1986a7dd1ebe0737c6d3e44fec5c27bd966ffb39ac5551786d9911f42a","saved":"baseline","scores":[{{"pin":"{pin}","case":"{case}","passed":true,"checks":{{"RequiredFacts":"Passed","RequiredTools":"Passed","Trajectory":"NotEvaluated","Latency":"Passed"}}}}]}}"#
                 ),
             ),
             (
                 "score-checkfailed",
                 format!(
-                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"score","status":"CheckFailed","code":4,"passed":false,"evaluated_checks":3,"passed_checks":2,"failed_checks":1,"saved":null,"scores":[{{"pin":"{pin}","case":"{case}","passed":false,"checks":{{"RequiredFacts":"Passed","RequiredTools":"Failed","Trajectory":"NotEvaluated","Latency":"Passed"}}}}]}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"score","status":"CheckFailed","code":4,"passed":false,"evaluated_checks":3,"passed_checks":2,"failed_checks":1,"run":"run-v1-sha256:a84c889b1324c2143538962fd765a8c7c405ea69ec5e388f6a60a4ba40afb368","saved":null,"scores":[{{"pin":"{pin}","case":"{case}","passed":false,"checks":{{"RequiredFacts":"Passed","RequiredTools":"Failed","Trajectory":"NotEvaluated","Latency":"Passed"}}}}]}}"#
                 ),
             ),
             (
                 "score-noevidence",
                 format!(
-                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"score","status":"NoEvidence","code":5,"passed":false,"evaluated_checks":0,"passed_checks":0,"failed_checks":0,"saved":null,"scores":[{{"pin":"{empty_pin}","case":"{empty_case}","passed":false,"checks":{{"RequiredFacts":"NotEvaluated","RequiredTools":"NotEvaluated","Trajectory":"NotEvaluated","Latency":"NotEvaluated"}}}}]}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"score","status":"NoEvidence","code":5,"passed":false,"evaluated_checks":0,"passed_checks":0,"failed_checks":0,"run":"run-v1-sha256:07548d1986a7dd1ebe0737c6d3e44fec5c27bd966ffb39ac5551786d9911f42a","saved":null,"scores":[{{"pin":"{empty_pin}","case":"{empty_case}","passed":false,"checks":{{"RequiredFacts":"NotEvaluated","RequiredTools":"NotEvaluated","Trajectory":"NotEvaluated","Latency":"NotEvaluated"}}}}]}}"#
                 ),
             ),
             (
