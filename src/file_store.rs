@@ -8,7 +8,7 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::Path,
     time::Duration,
 };
@@ -48,6 +48,19 @@ const NANOS_PER_SECOND: u32 = 1_000_000_000;
 /// there is no honest pin to give them. Version 1 is refused for the older
 /// reason that its scorecards could not tell a check that passed a stated
 /// requirement from one that had no requirement to check.
+///
+/// # Concurrent access
+///
+/// Reads and writes both take an exclusive advisory lock on `store.bin` for the
+/// duration of one whole-log read or one record append, and an append is synced
+/// before the lock is released. This is a correctness requirement and not a
+/// performance one. Records are not length-prefixed, so two interleaved appends
+/// do not race to be the last record, they produce a log that neither writer
+/// can replay, and an unlocked reader can replay half of a record that is still
+/// being written. The lock is released when the operation finishes and the
+/// operating system releases it if the process dies, so a killed writer cannot
+/// wedge the store. Each handle still replays into its own in-memory view, so a
+/// handle does not see another handle's later writes until it is reopened.
 #[derive(Debug)]
 pub struct FileStore {
     file: File,
@@ -62,12 +75,14 @@ impl FileStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
         fs::create_dir_all(path).map_err(io_error)?;
-        let file_path = path.join("store.bin");
-        if !file_path.exists() {
-            fs::write(&file_path, MAGIC).map_err(io_error)?;
-        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path.join("store.bin"))
+            .map_err(io_error)?;
 
-        let bytes = fs::read(&file_path).map_err(io_error)?;
+        let bytes = locked(&mut file, read_whole_log)?;
         let mut reader = Reader::new(&bytes);
         match reader.take(MAGIC.len())? {
             header if header == MAGIC => {}
@@ -90,10 +105,7 @@ impl FileStore {
         }
 
         let mut store = Self {
-            file: OpenOptions::new()
-                .append(true)
-                .open(file_path)
-                .map_err(io_error)?,
+            file,
             cases: HashMap::new(),
             pins: HashMap::new(),
             prod: BTreeMap::new(),
@@ -186,8 +198,40 @@ impl FileStore {
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
-        self.file.write_all(bytes).map_err(io_error)
+        locked(&mut self.file, |file| {
+            file.write_all(bytes).map_err(io_error)?;
+            file.sync_data().map_err(io_error)
+        })
     }
+}
+
+/// Runs one operation holding the exclusive lock, and releases it either way.
+///
+/// Releasing on the error path matters: a failed append must not leave the
+/// store locked against the next operation in this process.
+fn locked<T>(
+    file: &mut File,
+    operation: impl FnOnce(&mut File) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    file.lock().map_err(io_error)?;
+    let result = operation(file);
+    let unlocked = file.unlock().map_err(io_error);
+    result.and_then(|value| unlocked.map(|()| value))
+}
+
+/// Reads the whole log, writing the header first when the file is new.
+///
+/// Creating the header here rather than before opening the file keeps it inside
+/// the lock, so two processes opening a fresh store cannot both write it.
+fn read_whole_log(file: &mut File) -> Result<Vec<u8>, StoreError> {
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_error)?;
+    if bytes.is_empty() {
+        file.write_all(MAGIC).map_err(io_error)?;
+        file.sync_data().map_err(io_error)?;
+        bytes.extend_from_slice(MAGIC);
+    }
+    Ok(bytes)
 }
 
 impl CaseStore for FileStore {

@@ -123,6 +123,7 @@ mod tests {
     use std::{
         fs,
         path::PathBuf,
+        sync::Barrier,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
@@ -1200,6 +1201,69 @@ mod tests {
 
         drop(reopened);
         fs::remove_dir_all(path).unwrap();
+    }
+
+    /// Two writers against one store directory leave a log that still replays.
+    ///
+    /// Each writer opens its own handle, which is what a harness invoking the
+    /// gate twice at once does. Both race the creation of the store and then
+    /// append to it, and afterwards every record either writer wrote has to
+    /// come back, because a log that only half replays is the failure the lock
+    /// exists to prevent. Unlocked, this reports `unknown record type` from two
+    /// writers that both wrote the header.
+    ///
+    /// The rounds are what makes it an instrument rather than an anecdote: one
+    /// racing pair catches the defect only sometimes, so the test races a fresh
+    /// store many times.
+    #[test]
+    fn two_writers_against_one_store_produce_a_replayable_log() {
+        const ROUNDS: usize = 25;
+        const WRITERS: [&str; 2] = ["first", "second"];
+
+        for round in 0..ROUNDS {
+            let path = temp_store(&format!("concurrent-{round}"));
+            let directory = &path;
+            let together = Barrier::new(WRITERS.len());
+            let together = &together;
+
+            std::thread::scope(|scope| {
+                for writer in WRITERS {
+                    scope.spawn(move || {
+                        together.wait();
+                        let mut store = FileStore::open(directory)
+                            .unwrap_or_else(|error| panic!("round {round}, {writer}: {error}"));
+                        let pinned = pin_case(
+                            &mut store,
+                            Case::new(format!("Evaluate the {writer} writer."), ["recorded."]),
+                            ["search"],
+                            NO_REQUIREMENT,
+                            None,
+                        );
+                        store.approve(&pinned.pin_id()).unwrap();
+                        let scorecard = score_run(&passing_run(), std::slice::from_ref(&pinned));
+                        store.save_scorecard(writer, &scorecard).unwrap();
+                    });
+                }
+            });
+
+            let reopened = FileStore::open(&path)
+                .unwrap_or_else(|error| panic!("round {round} did not replay: {error}"));
+            assert_eq!(reopened.registered().len(), WRITERS.len());
+            assert_eq!(reopened.pins().len(), WRITERS.len());
+            assert_eq!(reopened.prod().len(), WRITERS.len());
+            for id in reopened.pins() {
+                assert!(reopened.load_pinned(&id).is_ok());
+            }
+            for writer in WRITERS {
+                assert!(
+                    reopened.load_scorecard(writer).is_ok(),
+                    "round {round} lost the {writer} writer's scorecard"
+                );
+            }
+
+            drop(reopened);
+            fs::remove_dir_all(path).unwrap();
+        }
     }
 
     fn temp_store(name: &str) -> PathBuf {
