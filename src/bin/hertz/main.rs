@@ -104,6 +104,8 @@ fn execute(
     match args::parse(args)? {
         Command::Help { requested } => Ok((None, Outcome::Helped { requested })),
 
+        Command::Version => Ok((None, Outcome::Versioned)),
+
         Command::Pin {
             store,
             case,
@@ -306,10 +308,13 @@ mod tests {
         assert_eq!(status, Status::Ok);
         assert!(json.ends_with("}\n"), "{json}");
         assert_eq!(json.matches('\n').count(), 1, "{json}");
+        // The version is not spelled out here, so a bump does not edit this
+        // test; `every_report_carries_this_binarys_version` checks the value.
         assert!(
-            json.starts_with(r#"{"format":"hertz-report-v1","command":"list""#),
+            json.starts_with(r#"{"format":"hertz-report-v1","tool_version":""#),
             "{json}"
         );
+        assert!(json.contains(r#""command":"list""#), "{json}");
         assert!(text.is_empty(), "{text}");
     }
 
