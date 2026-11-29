@@ -474,11 +474,11 @@ Keep the recorded run bytes, not only the scorecard.
 
 #[cfg(test)]
 mod tests {
-    use super::{compared_status, only_in, scored_status, Outcome};
+    use super::{compared_status, only_in, scored_status, Listing, Outcome};
     use crate::status::Status;
     use hertz_evaluator::{
-        compare_scorecards, score_run, Case, CaseStore, ComparisonOutcome, InMemoryStore, Pin,
-        PinStore, PinnedCase, RecordedRun, Scorecard,
+        compare_scorecards, score_run, Approval, Case, CaseStore, ComparisonOutcome, InMemoryStore,
+        Pin, PinStore, PinnedCase, RecordedRun, Scorecard,
     };
     use std::time::Duration;
 
@@ -674,165 +674,308 @@ mod tests {
         String::from_utf8(bytes).unwrap()
     }
 
+    /// One outcome per state the report can carry, so the golden table covers
+    /// the whole surface rather than the states that happened to break.
+    fn every_state() -> Vec<(&'static str, Outcome)> {
+        let scored = pinned(&["search"], &[], Some(100));
+        let pin_id = scored.pin_id();
+        let case_id = scored.case_id();
+        let other = pinned(&["search"], &["plan"], Some(100)).pin_id();
+        let passed = score(&["search"], &[], Some(100), &passing());
+        let failed = score(&["search"], &[], Some(100), &failing());
+        let one_pin = score_run(&passing(), std::slice::from_ref(&scored));
+        let stricter = score(&["search"], &["plan"], Some(100), &passing());
+        let nothing = score_run(&passing(), &[nothing_stated()]);
+
+        vec![
+            ("help", Outcome::Helped { requested: true }),
+            ("help-unasked", Outcome::Helped { requested: false }),
+            (
+                "pin",
+                Outcome::Pinned {
+                    pin: pin_id,
+                    case: case_id,
+                },
+            ),
+            (
+                "approve-added",
+                Outcome::Approved {
+                    pin: pin_id,
+                    approval: Approval::Added,
+                },
+            ),
+            (
+                "approve-unchanged",
+                Outcome::Approved {
+                    pin: pin_id,
+                    approval: Approval::Unchanged,
+                },
+            ),
+            (
+                "approve-superseded",
+                Outcome::Approved {
+                    pin: pin_id,
+                    approval: Approval::Superseded(other),
+                },
+            ),
+            ("demote", Outcome::Demoted { pin: pin_id }),
+            (
+                "list-empty",
+                Outcome::Listed {
+                    pins: Vec::new(),
+                    prod_only: true,
+                },
+            ),
+            (
+                "list-one",
+                Outcome::Listed {
+                    pins: vec![Listing {
+                        pin: scored.pin().clone(),
+                        case: scored.case().clone(),
+                        approved: true,
+                    }],
+                    prod_only: false,
+                },
+            ),
+            (
+                "score-passed",
+                Outcome::Scored {
+                    scorecard: passed.clone(),
+                    saved: Some("baseline".to_owned()),
+                },
+            ),
+            (
+                "score-checkfailed",
+                Outcome::Scored {
+                    scorecard: failed.clone(),
+                    saved: None,
+                },
+            ),
+            (
+                "score-noevidence",
+                Outcome::Scored {
+                    scorecard: nothing.clone(),
+                    saved: None,
+                },
+            ),
+            (
+                "compare-improved",
+                Outcome::Compared {
+                    report: compare_scorecards(&one_pin, Some(&failed)),
+                    candidate: one_pin.clone(),
+                    baseline: Some(failed.clone()),
+                    allow_first_run: false,
+                },
+            ),
+            (
+                "compare-unchanged",
+                Outcome::Compared {
+                    report: compare_scorecards(&passed, Some(&passed)),
+                    candidate: passed.clone(),
+                    baseline: Some(passed.clone()),
+                    allow_first_run: false,
+                },
+            ),
+            (
+                "compare-checkfailed",
+                Outcome::Compared {
+                    report: compare_scorecards(&failed, Some(&failed)),
+                    candidate: failed.clone(),
+                    baseline: Some(failed),
+                    allow_first_run: false,
+                },
+            ),
+            (
+                "compare-noevidence",
+                Outcome::Compared {
+                    report: compare_scorecards(&nothing, Some(&nothing)),
+                    candidate: nothing.clone(),
+                    baseline: Some(nothing),
+                    allow_first_run: false,
+                },
+            ),
+            (
+                "compare-firstrun",
+                Outcome::Compared {
+                    report: compare_scorecards(&passed, None),
+                    candidate: passed.clone(),
+                    baseline: None,
+                    allow_first_run: false,
+                },
+            ),
+            (
+                "compare-firstrun-allowed",
+                Outcome::Compared {
+                    report: compare_scorecards(&passed, None),
+                    candidate: passed,
+                    baseline: None,
+                    allow_first_run: true,
+                },
+            ),
+            (
+                "compare-incomparable",
+                Outcome::Compared {
+                    report: compare_scorecards(&stricter, Some(&one_pin)),
+                    candidate: stricter,
+                    baseline: Some(one_pin),
+                    allow_first_run: false,
+                },
+            ),
+        ]
+    }
+
+    /// The exact report bytes for every state, so renaming a field, reordering
+    /// one or dropping one cannot pass. The ids are interpolated from the
+    /// values under test rather than written out: the digests are frozen by the
+    /// library's own encoding tests, and what this pins is the report.
     #[test]
-    fn a_scored_report_carries_the_counts_and_one_entry_per_pin() {
-        let scorecard = score(&["search"], &[], Some(100), &passing());
-        let pin = scorecard.cases()[0].pin_id().to_string();
-        let case = scorecard.cases()[0].case_id().to_string();
-        let outcome = Outcome::Scored {
-            scorecard,
-            saved: Some("candidate".to_owned()),
-        };
-        assert_eq!(
-            json(&outcome),
-            format!(
-                concat!(
-                    r#"{{"format":"hertz-report-v1","command":"score","status":"Passed","code":0,"#,
-                    r#""passed":true,"evaluated_checks":3,"passed_checks":3,"failed_checks":0,"#,
-                    r#""saved":"candidate","scores":[{{"pin":"{pin}","case":"{case}","#,
-                    r#""passed":true,"checks":{{"RequiredFacts":"Passed","#,
-                    r#""RequiredTools":"Passed","Trajectory":"NotEvaluated","#,
-                    r#""Latency":"Passed"}}}}]}}"#,
+    fn the_report_bytes_are_pinned_for_every_state() {
+        let scored = pinned(&["search"], &[], Some(100));
+        let pin = scored.pin_id().to_string();
+        let case = scored.case_id().to_string();
+        let other = pinned(&["search"], &["plan"], Some(100))
+            .pin_id()
+            .to_string();
+        let stating_nothing = nothing_stated();
+        let empty_pin = stating_nothing.pin_id().to_string();
+        let empty_case = stating_nothing.case_id().to_string();
+
+        let golden: Vec<(&str, String)> = vec![
+            (
+                "help",
+                r#"{"format":"hertz-report-v1","command":"help","status":"Ok","code":0}"#.to_owned(),
+            ),
+            (
+                "help-unasked",
+                r#"{"format":"hertz-report-v1","command":"help","status":"Usage","code":64}"#.to_owned(),
+            ),
+            (
+                "pin",
+                format!(
+                    r#"{{"format":"hertz-report-v1","command":"pin","status":"Ok","code":0,"pin":"{pin}","case":"{case}"}}"#
                 ),
-                pin = pin,
-                case = case
-            )
-        );
-    }
-
-    #[test]
-    fn a_compared_report_carries_the_candidates_own_counts_beside_the_outcome() {
-        let candidate = score(&["report"], &[], None, &failing());
-        let baseline = score(&["report"], &[], None, &failing());
-        let report = compare_scorecards(&candidate, Some(&baseline));
-        let outcome = Outcome::Compared {
-            report,
-            candidate,
-            baseline: Some(baseline),
-            allow_first_run: false,
-        };
-        assert_eq!(
-            json(&outcome),
-            r#"{"format":"hertz-report-v1","command":"compare","status":"CheckFailed","code":4,"outcome":"Unchanged","incomparability":null,"baseline_passed_checks":1,"candidate_passed_checks":1,"candidate_failed_checks":1,"candidate_evaluated_checks":2,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#
-        );
-    }
-
-    #[test]
-    fn an_incomparable_report_names_the_pins_on_each_side() {
-        let candidate = score(&["search"], &[], None, &passing());
-        let baseline = score(&["search", "search"], &[], None, &passing());
-        let report = compare_scorecards(&candidate, Some(&baseline));
-        let candidate_pin = candidate.cases()[0].pin_id().to_string();
-        let baseline_pin = baseline.cases()[0].pin_id().to_string();
-        let outcome = Outcome::Compared {
-            report,
-            candidate,
-            baseline: Some(baseline),
-            allow_first_run: false,
-        };
-        let json = json(&outcome);
-        assert!(
-            json.contains(r#""status":"Incomparable","code":2"#),
-            "{json}"
-        );
-        assert!(
-            json.contains(r#""incomparability":"StatedRequirementsDiffer""#),
-            "{json}"
-        );
-        assert!(
-            json.contains(&format!(r#""baseline_only":["{baseline_pin}"]"#)),
-            "{json}"
-        );
-        assert!(
-            json.contains(&format!(r#""candidate_only":["{candidate_pin}"]"#)),
-            "{json}"
-        );
-    }
-
-    #[test]
-    fn a_first_run_report_says_first_run_whatever_the_code_was_relaxed_to() {
-        let candidate = score(&["search"], &[], None, &passing());
-        let report = compare_scorecards(&candidate, None);
-        for (allow, code) in [(false, "3"), (true, "0")] {
-            let outcome = Outcome::Compared {
-                report,
-                candidate: candidate.clone(),
-                baseline: None,
-                allow_first_run: allow,
-            };
-            let json = json(&outcome);
-            assert!(json.contains(r#""status":"FirstRun""#), "{json}");
-            assert!(json.contains(r#""outcome":"FirstRun""#), "{json}");
-            assert!(json.contains(&format!(r#""code":{code}"#)), "{json}");
-            assert!(json.contains(r#""baseline_passed_checks":null"#), "{json}");
-        }
-    }
-
-    #[test]
-    fn every_report_opens_with_the_same_four_fields() {
-        let scorecard = score(&["search"], &[], None, &passing());
-        let report = compare_scorecards(&scorecard, None);
-        let outcomes = [
-            Outcome::Helped { requested: true },
-            Outcome::Pinned {
-                pin: scorecard.cases()[0].pin_id(),
-                case: scorecard.cases()[0].case_id(),
-            },
-            Outcome::Demoted {
-                pin: scorecard.cases()[0].pin_id(),
-            },
-            Outcome::Listed {
-                pins: Vec::new(),
-                prod_only: true,
-            },
-            Outcome::Scored {
-                scorecard: scorecard.clone(),
-                saved: None,
-            },
-            Outcome::Compared {
-                report,
-                candidate: scorecard,
-                baseline: None,
-                allow_first_run: false,
-            },
+            ),
+            (
+                "approve-added",
+                format!(
+                    r#"{{"format":"hertz-report-v1","command":"approve","status":"Ok","code":0,"pin":"{pin}","approval":"Added","superseded":null}}"#
+                ),
+            ),
+            (
+                "approve-unchanged",
+                format!(
+                    r#"{{"format":"hertz-report-v1","command":"approve","status":"Ok","code":0,"pin":"{pin}","approval":"Unchanged","superseded":null}}"#
+                ),
+            ),
+            (
+                "approve-superseded",
+                format!(
+                    r#"{{"format":"hertz-report-v1","command":"approve","status":"Ok","code":0,"pin":"{pin}","approval":"Superseded","superseded":"{other}"}}"#
+                ),
+            ),
+            (
+                "demote",
+                format!(
+                    r#"{{"format":"hertz-report-v1","command":"demote","status":"Ok","code":0,"pin":"{pin}"}}"#
+                ),
+            ),
+            (
+                "list-empty",
+                r#"{"format":"hertz-report-v1","command":"list","status":"Ok","code":0,"prod_only":true,"pins":[]}"#.to_owned(),
+            ),
+            (
+                "list-one",
+                format!(
+                    r#"{{"format":"hertz-report-v1","command":"list","status":"Ok","code":0,"prod_only":false,"pins":[{{"pin":"{pin}","case":"{case}","wording":"Evaluate a recorded deployment check.","facts":["The regression suite passed."],"tools":["search"],"steps":[],"latency_ms":100,"approved":true}}]}}"#
+                ),
+            ),
+            (
+                "score-passed",
+                format!(
+                    r#"{{"format":"hertz-report-v1","command":"score","status":"Passed","code":0,"passed":true,"evaluated_checks":3,"passed_checks":3,"failed_checks":0,"saved":"baseline","scores":[{{"pin":"{pin}","case":"{case}","passed":true,"checks":{{"RequiredFacts":"Passed","RequiredTools":"Passed","Trajectory":"NotEvaluated","Latency":"Passed"}}}}]}}"#
+                ),
+            ),
+            (
+                "score-checkfailed",
+                format!(
+                    r#"{{"format":"hertz-report-v1","command":"score","status":"CheckFailed","code":4,"passed":false,"evaluated_checks":3,"passed_checks":2,"failed_checks":1,"saved":null,"scores":[{{"pin":"{pin}","case":"{case}","passed":false,"checks":{{"RequiredFacts":"Passed","RequiredTools":"Failed","Trajectory":"NotEvaluated","Latency":"Passed"}}}}]}}"#
+                ),
+            ),
+            (
+                "score-noevidence",
+                format!(
+                    r#"{{"format":"hertz-report-v1","command":"score","status":"NoEvidence","code":5,"passed":false,"evaluated_checks":0,"passed_checks":0,"failed_checks":0,"saved":null,"scores":[{{"pin":"{empty_pin}","case":"{empty_case}","passed":false,"checks":{{"RequiredFacts":"NotEvaluated","RequiredTools":"NotEvaluated","Trajectory":"NotEvaluated","Latency":"NotEvaluated"}}}}]}}"#
+                ),
+            ),
+            (
+                "compare-improved",
+                r#"{"format":"hertz-report-v1","command":"compare","status":"Improved","code":0,"outcome":"Improved","incomparability":null,"baseline_passed_checks":2,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+            ),
+            (
+                "compare-unchanged",
+                r#"{"format":"hertz-report-v1","command":"compare","status":"Unchanged","code":0,"outcome":"Unchanged","incomparability":null,"baseline_passed_checks":3,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+            ),
+            (
+                "compare-checkfailed",
+                r#"{"format":"hertz-report-v1","command":"compare","status":"CheckFailed","code":4,"outcome":"Unchanged","incomparability":null,"baseline_passed_checks":2,"candidate_passed_checks":2,"candidate_failed_checks":1,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+            ),
+            (
+                "compare-noevidence",
+                r#"{"format":"hertz-report-v1","command":"compare","status":"NoEvidence","code":5,"outcome":"Unchanged","incomparability":null,"baseline_passed_checks":0,"candidate_passed_checks":0,"candidate_failed_checks":0,"candidate_evaluated_checks":0,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+            ),
+            (
+                "compare-firstrun",
+                r#"{"format":"hertz-report-v1","command":"compare","status":"FirstRun","code":3,"outcome":"FirstRun","incomparability":null,"baseline_passed_checks":null,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+            ),
+            (
+                "compare-firstrun-allowed",
+                r#"{"format":"hertz-report-v1","command":"compare","status":"FirstRun","code":0,"outcome":"FirstRun","incomparability":null,"baseline_passed_checks":null,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":true,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+            ),
+            (
+                "compare-incomparable",
+                format!(
+                    r#"{{"format":"hertz-report-v1","command":"compare","status":"Incomparable","code":2,"outcome":"Incomparable","incomparability":"StatedRequirementsDiffer","baseline_passed_checks":3,"candidate_passed_checks":4,"candidate_failed_checks":0,"candidate_evaluated_checks":4,"allow_first_run":false,"baseline_only":["{pin}"],"candidate_only":["{other}"]}}"#
+                ),
+            ),
         ];
-        for outcome in &outcomes {
-            let json = json(outcome);
-            assert!(
-                json.starts_with(&format!(
-                    r#"{{"format":"hertz-report-v1","command":"{}","status":"#,
-                    outcome.command()
-                )),
-                "{json}"
-            );
-            assert!(json.contains(r#""code":"#), "{json}");
-            assert!(json.ends_with('}'), "{json}");
+
+        let actual: Vec<(&str, String)> = every_state()
+            .iter()
+            .map(|(label, outcome)| (*label, json(outcome)))
+            .collect();
+        assert_eq!(
+            actual.len(),
+            golden.len(),
+            "every_state and the golden table must list the same states"
+        );
+        for ((label, actual), (golden_label, golden)) in actual.iter().zip(&golden) {
+            assert_eq!(label, golden_label);
+            assert_eq!(actual, golden, "{label}");
         }
     }
 
     #[test]
     fn an_explanation_is_written_for_a_closed_gate_and_withheld_for_an_open_one() {
-        let failing_card = score(&["report"], &[], None, &failing());
-        let passing_card = score(&["search"], &[], None, &passing());
-        for (outcome, expect_text) in [
-            (
-                Outcome::Scored {
-                    scorecard: failing_card,
-                    saved: None,
-                },
-                true,
-            ),
-            (
-                Outcome::Scored {
-                    scorecard: passing_card,
-                    saved: None,
-                },
-                false,
-            ),
-        ] {
+        for (label, outcome) in every_state() {
+            let status = outcome.status();
             let mut err = Vec::new();
-            outcome.explain(None, outcome.status(), &mut err).unwrap();
-            assert_eq!(!err.is_empty(), expect_text, "{}", outcome.command());
+            outcome.explain(None, status, &mut err).unwrap();
+            let explained = !err.is_empty();
+            let expected = !status.gate_open()
+                || matches!(outcome, Outcome::Helped { .. })
+                || matches!(
+                    outcome,
+                    Outcome::Approved {
+                        approval: Approval::Superseded(_),
+                        ..
+                    }
+                );
+            assert_eq!(
+                explained,
+                expected,
+                "{label}: {}",
+                String::from_utf8_lossy(&err)
+            );
         }
     }
 
