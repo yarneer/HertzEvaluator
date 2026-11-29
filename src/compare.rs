@@ -1,4 +1,4 @@
-use crate::{CaseScore, CheckKind, Scorecard};
+use crate::{CaseId, PinId, Scorecard};
 use std::fmt;
 
 /// The aggregate result of comparing a candidate scorecard with a baseline.
@@ -42,13 +42,16 @@ pub enum ComparisonOutcome {
 pub enum Incomparability {
     /// The two scorecards do not cover the same cases.
     CaseSetDiffers,
-    /// The two scorecards cover the same cases, but at least one case stated a
-    /// different set of requirements, so a different set of checks was
-    /// evaluated.
+    /// The two scorecards cover the same cases, but at least one case was
+    /// scored against a different pin.
     ///
-    /// This is the shape of a withdrawn requirement and of a newly stated one.
-    /// Neither is the run getting worse or better, and neither leaves a
-    /// passed-check delta that means anything.
+    /// This covers a withdrawn requirement, a newly stated one, and a
+    /// requirement whose value changed while staying stated: a stricter tool
+    /// list, a lower latency ceiling, a reordered trajectory. None of these is
+    /// the run getting worse or better, and none leaves a passed-check delta
+    /// that means anything. The variant keeps its name and its place, so an
+    /// exhaustive `match` still compiles and still reads as "the same cases,
+    /// held to a different standard".
     StatedRequirementsDiffer,
 }
 
@@ -58,6 +61,8 @@ pub struct ComparisonReport {
     outcome: ComparisonOutcome,
     baseline_passed_checks: Option<usize>,
     candidate_passed_checks: usize,
+    candidate_failed_checks: usize,
+    candidate_evaluated_checks: usize,
 }
 
 impl ComparisonReport {
@@ -93,6 +98,28 @@ impl ComparisonReport {
     /// from the other states nothing about the run.
     pub const fn candidate_passed_checks(&self) -> usize {
         self.candidate_passed_checks
+    }
+
+    /// Returns how many stated requirements the candidate missed.
+    ///
+    /// A delta is not a verdict on the candidate. A candidate that fails
+    /// exactly what the baseline failed is [`ComparisonOutcome::Unchanged`],
+    /// which is the truth about the delta and not permission to ship: the run
+    /// still missed a stated requirement. A caller that gates on this
+    /// comparison alone has to read this count, or
+    /// [`Scorecard::passed`](crate::Scorecard::passed) on the candidate, before
+    /// it treats the outcome as a gate.
+    pub const fn candidate_failed_checks(&self) -> usize {
+        self.candidate_failed_checks
+    }
+
+    /// Returns how many checks the candidate evaluated against a stated
+    /// requirement.
+    ///
+    /// Zero means the candidate judged nothing, so it is not evidence of
+    /// anything, whatever the outcome says.
+    pub const fn candidate_evaluated_checks(&self) -> usize {
+        self.candidate_evaluated_checks
     }
 }
 
@@ -150,11 +177,15 @@ impl fmt::Display for ComparisonReport {
 /// shape that keeps one reachable is not a repair.
 pub fn compare_scorecards(candidate: &Scorecard, baseline: Option<&Scorecard>) -> ComparisonReport {
     let candidate_passed_checks = candidate.passed_checks();
+    let candidate_failed_checks = candidate.failed_checks();
+    let candidate_evaluated_checks = candidate.evaluated_checks();
     let Some(baseline) = baseline else {
         return ComparisonReport {
             outcome: ComparisonOutcome::FirstRun,
             baseline_passed_checks: None,
             candidate_passed_checks,
+            candidate_failed_checks,
+            candidate_evaluated_checks,
         };
     };
 
@@ -170,58 +201,44 @@ pub fn compare_scorecards(candidate: &Scorecard, baseline: Option<&Scorecard>) -
         outcome,
         baseline_passed_checks: Some(baseline_passed_checks),
         candidate_passed_checks,
+        candidate_failed_checks,
+        candidate_evaluated_checks,
     }
 }
 
+/// Decides comparability from what each side was scored against, by id.
+///
+/// This replaces a bitmask of the evaluated check kinds, which was a proxy for
+/// "judged the same things" built before a pin had an address. The same
+/// [`PinId`] implies the same evaluated surface, because a scorecard is only
+/// built by scoring against a pin or by a restore that refuses outcomes
+/// disagreeing with their pin. So once pins are addressed the bitmask can only
+/// repeat what the id already says, and it is blind to the case the id catches:
+/// a requirement whose value changed while staying stated.
 fn incomparability(candidate: &Scorecard, baseline: &Scorecard) -> Option<Incomparability> {
-    let candidate_surface = evaluated_surface(candidate);
-    let baseline_surface = evaluated_surface(baseline);
-    if candidate_surface
+    let candidate = judged_against(candidate);
+    let baseline = judged_against(baseline);
+    if candidate
         .iter()
         .map(|(case, _)| case)
-        .ne(baseline_surface.iter().map(|(case, _)| case))
+        .ne(baseline.iter().map(|(case, _)| case))
     {
         return Some(Incomparability::CaseSetDiffers);
     }
-    if candidate_surface != baseline_surface {
-        return Some(Incomparability::StatedRequirementsDiffer);
-    }
-    None
+    (candidate != baseline).then_some(Incomparability::StatedRequirementsDiffer)
 }
 
-/// Returns which checks carried a verdict, as one sorted entry per scored case.
+/// Returns one case-and-pin entry per scored case, sorted.
 ///
-/// Sorting by case digest makes the comparison independent of pinned order, and
-/// keeping one entry per case rather than collapsing by id keeps a case listed
-/// twice distinguishable from a case listed once.
-fn evaluated_surface(scorecard: &Scorecard) -> Vec<([u8; 32], u8)> {
-    let mut surface: Vec<_> = scorecard
+/// Sorting makes the comparison independent of pinned order, and keeping one
+/// entry per case rather than collapsing by id keeps a case listed twice
+/// distinguishable from a case listed once.
+fn judged_against(scorecard: &Scorecard) -> Vec<(CaseId, PinId)> {
+    let mut judged: Vec<_> = scorecard
         .cases()
         .iter()
-        .map(|case| (case.case_id().digest(), evaluated_kinds(case)))
+        .map(|case| (case.case_id(), case.pin_id()))
         .collect();
-    surface.sort_unstable();
-    surface
-}
-
-/// Returns one bit per check kind that carried a verdict.
-///
-/// The bits are combined with a bitwise or rather than added, so the mask does
-/// not depend on each kind appearing at most once. Addition would carry a
-/// repeated kind into the neighbouring kind's bit and silently report a
-/// different verdict surface as the same one.
-fn evaluated_kinds(case: &CaseScore) -> u8 {
-    case.checks()
-        .iter()
-        .filter(|check| check.evaluated())
-        .fold(0, |mask, check| mask | 1 << kind_index(check.kind()))
-}
-
-const fn kind_index(kind: CheckKind) -> u8 {
-    match kind {
-        CheckKind::RequiredFacts => 0,
-        CheckKind::RequiredTools => 1,
-        CheckKind::Trajectory => 2,
-        CheckKind::Latency => 3,
-    }
+    judged.sort_unstable();
+    judged
 }

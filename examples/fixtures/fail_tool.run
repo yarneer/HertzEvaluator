@@ -1,4 +1,8 @@
+hertz-run-v1
 output=The regression suite passed.
-tools=search
-trajectory=plan,search,report,finish
+tool=search
+step=plan
+step=search
+step=report
+step=finish
 elapsed_ms=80

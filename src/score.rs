@@ -1,5 +1,5 @@
-use crate::{Case, CaseId};
-use std::{error::Error, fmt, time::Duration};
+use crate::{CaseId, PinId, PinnedCase};
+use std::{fmt, time::Duration};
 
 /// One completed run, recorded before scoring begins.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,75 +27,6 @@ impl RecordedRun {
     }
 }
 
-/// An exact case version and its deterministic run constraints.
-///
-/// Every constraint is optional, and an absent constraint is not a satisfied
-/// one. A constraint left out here makes its check report
-/// [`CheckOutcome::NotEvaluated`] instead of passing on an empty requirement.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PinnedCase {
-    id: CaseId,
-    case: Case,
-    required_tools: Vec<String>,
-    required_trajectory: Vec<String>,
-    latency_ceiling: Option<Duration>,
-}
-
-impl PinnedCase {
-    /// Pins a case id and configures exact tool names, ordered trajectory
-    /// steps, and an inclusive latency ceiling.
-    ///
-    /// An empty tool list, an empty trajectory, or a `None` ceiling states no
-    /// requirement, and the matching check reports
-    /// [`CheckOutcome::NotEvaluated`].
-    pub fn new(
-        id: CaseId,
-        case: Case,
-        required_tools: impl IntoIterator<Item = impl Into<String>>,
-        required_trajectory: impl IntoIterator<Item = impl Into<String>>,
-        latency_ceiling: Option<Duration>,
-    ) -> Result<Self, PinError> {
-        let actual = case.id();
-        if id != actual {
-            return Err(PinError::IdMismatch {
-                supplied: id,
-                actual,
-            });
-        }
-        Ok(Self {
-            id,
-            case,
-            required_tools: required_tools.into_iter().map(Into::into).collect(),
-            required_trajectory: required_trajectory.into_iter().map(Into::into).collect(),
-            latency_ceiling,
-        })
-    }
-
-    /// Returns the exact content address being scored.
-    pub const fn id(&self) -> CaseId {
-        self.id
-    }
-}
-
-/// Failure to pair a case with its exact content address.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PinError {
-    /// The supplied id does not address the supplied case.
-    IdMismatch { supplied: CaseId, actual: CaseId },
-}
-
-impl fmt::Display for PinError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::IdMismatch { supplied, actual } => {
-                write!(formatter, "case id {supplied} does not match {actual}")
-            }
-        }
-    }
-}
-
-impl Error for PinError {}
-
 /// A deterministic check category.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CheckKind {
@@ -105,19 +36,34 @@ pub enum CheckKind {
     Latency,
 }
 
+impl CheckKind {
+    /// Every kind, in the fixed order of [`CaseScore::checks`].
+    ///
+    /// The one declaration of check order. A stored scorecard records its
+    /// outcomes by position in this order, so the file format carries no check
+    /// category of its own and a stored category cannot contradict the position
+    /// it was written at.
+    pub const ALL: [CheckKind; 4] = [
+        CheckKind::RequiredFacts,
+        CheckKind::RequiredTools,
+        CheckKind::Trajectory,
+        CheckKind::Latency,
+    ];
+}
+
 /// What one deterministic check concluded about a recorded run.
 ///
-/// A check is evaluated when, and only when, the pinned case states a
-/// requirement for it. Without a requirement there is nothing to compare the
-/// run against, so the check reports [`CheckOutcome::NotEvaluated`] rather than
-/// passing on an empty requirement.
+/// A check is evaluated when, and only when, the pin states a requirement for
+/// it, which is [`PinnedCase::evaluates`]. Without a requirement there is
+/// nothing to compare the run against, so the check reports
+/// [`CheckOutcome::NotEvaluated`] rather than passing on an empty requirement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CheckOutcome {
-    /// The case stated a requirement and the run satisfied it.
+    /// The pin stated a requirement and the run satisfied it.
     Passed,
-    /// The case stated a requirement and the run did not satisfy it.
+    /// The pin stated a requirement and the run did not satisfy it.
     Failed,
-    /// The case stated no requirement, so the run was not judged.
+    /// The pin stated no requirement, so the run was not judged.
     NotEvaluated,
 }
 
@@ -139,38 +85,50 @@ impl CheckResult {
         self.outcome
     }
 
-    /// Returns whether the case stated a requirement that the run satisfied.
+    /// Returns whether the pin stated a requirement that the run satisfied.
     ///
     /// A check with no requirement to compare against is not a pass.
     pub const fn passed(&self) -> bool {
         matches!(self.outcome, CheckOutcome::Passed)
     }
 
-    /// Returns whether the case stated a requirement that the run missed.
+    /// Returns whether the pin stated a requirement that the run missed.
     pub const fn failed(&self) -> bool {
         matches!(self.outcome, CheckOutcome::Failed)
     }
 
-    /// Returns whether the case stated a requirement at all.
+    /// Returns whether the pin stated a requirement at all.
     pub const fn evaluated(&self) -> bool {
         !matches!(self.outcome, CheckOutcome::NotEvaluated)
     }
 }
 
 /// All check results for one pinned case.
+///
+/// This records the [`PinId`] it was scored against beside the [`CaseId`]. The
+/// pin id says which requirements were applied, and the case id cannot be
+/// recovered from it, so a comparison needs both to tell "a different case"
+/// apart from "the same case held to a different standard".
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CaseScore {
+    pin_id: PinId,
     case_id: CaseId,
     checks: [CheckResult; 4],
 }
 
 impl CaseScore {
-    /// Returns the exact case version scored.
+    /// Returns the exact pin this case was scored against.
+    pub const fn pin_id(&self) -> PinId {
+        self.pin_id
+    }
+
+    /// Returns the exact case version scored, which is the case the pin names.
     pub const fn case_id(&self) -> CaseId {
         self.case_id
     }
 
-    /// Returns one result for each deterministic check category.
+    /// Returns one result for each deterministic check category, in
+    /// [`CheckKind::ALL`] order.
     pub const fn checks(&self) -> &[CheckResult; 4] {
         &self.checks
     }
@@ -181,8 +139,8 @@ impl CaseScore {
     /// evaluated. A case whose every check reports
     /// [`CheckOutcome::NotEvaluated`] states no requirement at all, so it
     /// verified nothing and cannot stand in for a pass. Counting it as one is
-    /// what let cases with no tool, trajectory, or latency requirement score
-    /// the same as cases that met every requirement they stated.
+    /// what let pins with no tool, trajectory, or latency requirement score the
+    /// same as pins that met every requirement they stated.
     pub fn passed(&self) -> bool {
         self.checks.iter().any(CheckResult::passed) && !self.checks.iter().any(CheckResult::failed)
     }
@@ -195,6 +153,11 @@ impl CaseScore {
     /// Returns how many checks passed a stated requirement.
     pub fn passed_checks(&self) -> usize {
         self.checks.iter().filter(|check| check.passed()).count()
+    }
+
+    /// Returns how many checks missed a stated requirement.
+    pub fn failed_checks(&self) -> usize {
+        self.checks.iter().filter(|check| check.failed()).count()
     }
 }
 
@@ -228,63 +191,116 @@ impl Scorecard {
     pub fn passed_checks(&self) -> usize {
         self.cases.iter().map(CaseScore::passed_checks).sum()
     }
+
+    /// Returns how many checks missed a stated requirement.
+    ///
+    /// A gate that reads only a comparison needs this, because a delta
+    /// describes the two runs and not the candidate: failing exactly what the
+    /// baseline failed is no change and still a failure.
+    pub fn failed_checks(&self) -> usize {
+        self.cases.iter().map(CaseScore::failed_checks).sum()
+    }
+
+    /// Rebuilds a stored scorecard, trusting nothing the bytes claim.
+    ///
+    /// The second of the two ways a scorecard comes into being, beside
+    /// [`score_run`], so the agreement between a pin and the outcomes recorded
+    /// under it is enforced in exactly two places and nowhere else. Each row is
+    /// a resolved pin and its four recorded outcomes in [`CheckKind::ALL`]
+    /// order. A row that disagrees with [`PinnedCase::evaluates`] about whether
+    /// a check was evaluated is refused, which is what lets a comparison trust
+    /// the [`PinId`] alone.
+    pub(crate) fn restore(
+        rows: Vec<(PinnedCase, [CheckOutcome; 4])>,
+    ) -> Result<Self, RestoreError> {
+        let mut cases = Vec::with_capacity(rows.len());
+        for (pinned, outcomes) in rows {
+            let mut checks = CheckKind::ALL.map(|kind| CheckResult {
+                kind,
+                outcome: CheckOutcome::NotEvaluated,
+            });
+            for (check, outcome) in checks.iter_mut().zip(outcomes) {
+                if pinned.evaluates(check.kind) != (outcome != CheckOutcome::NotEvaluated) {
+                    return Err(RestoreError::SurfaceMismatch {
+                        pin: pinned.pin_id(),
+                        kind: check.kind,
+                    });
+                }
+                check.outcome = outcome;
+            }
+            cases.push(CaseScore {
+                pin_id: pinned.pin_id(),
+                case_id: pinned.case_id(),
+                checks,
+            });
+        }
+        Ok(Self { cases })
+    }
 }
 
-/// Scores an already-recorded run without mutating case storage.
+/// A stored scorecard that contradicts the pin it names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RestoreError {
+    SurfaceMismatch { pin: PinId, kind: CheckKind },
+}
+
+impl fmt::Display for RestoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SurfaceMismatch { pin, kind } => write!(
+                formatter,
+                "stored scorecard disagrees with {pin} about whether {kind:?} was evaluated"
+            ),
+        }
+    }
+}
+
+/// Scores an already-recorded run without mutating storage.
 ///
-/// Each check reports [`CheckOutcome::NotEvaluated`] when its pinned case
-/// states no requirement for it, so an unrecorded constraint never reads as a
-/// satisfied one.
+/// Each check reports [`CheckOutcome::NotEvaluated`] when
+/// [`PinnedCase::evaluates`] is false for it, so an unrecorded constraint never
+/// reads as a satisfied one.
 pub fn score_run(run: &RecordedRun, pinned_cases: &[PinnedCase]) -> Scorecard {
     let cases = pinned_cases
         .iter()
         .map(|pinned| CaseScore {
-            case_id: pinned.id,
-            checks: [
-                result(
-                    CheckKind::RequiredFacts,
-                    judge(pinned.case.required_facts(), |facts| {
-                        facts.iter().all(|fact| run.output.contains(fact))
-                    }),
-                ),
-                result(
-                    CheckKind::RequiredTools,
-                    judge(&pinned.required_tools, |tools| {
-                        tools.iter().all(|tool| run.tools.contains(tool))
-                    }),
-                ),
-                result(
-                    CheckKind::Trajectory,
-                    judge(&pinned.required_trajectory, |steps| {
-                        is_ordered_subsequence(steps, &run.trajectory)
-                    }),
-                ),
-                result(
-                    CheckKind::Latency,
-                    pinned
-                        .latency_ceiling
-                        .map(|ceiling| run.elapsed <= ceiling),
-                ),
-            ],
+            pin_id: pinned.pin_id(),
+            case_id: pinned.case_id(),
+            checks: CheckKind::ALL.map(|kind| CheckResult {
+                kind,
+                outcome: if !pinned.evaluates(kind) {
+                    CheckOutcome::NotEvaluated
+                } else if satisfies(run, pinned, kind) {
+                    CheckOutcome::Passed
+                } else {
+                    CheckOutcome::Failed
+                },
+            }),
         })
         .collect();
     Scorecard { cases }
 }
 
-fn result(kind: CheckKind, judgment: Option<bool>) -> CheckResult {
-    let outcome = match judgment {
-        Some(true) => CheckOutcome::Passed,
-        Some(false) => CheckOutcome::Failed,
-        None => CheckOutcome::NotEvaluated,
-    };
-    CheckResult { kind, outcome }
-}
-
-fn judge(required: &[String], satisfied: impl FnOnce(&[String]) -> bool) -> Option<bool> {
-    if required.is_empty() {
-        return None;
+fn satisfies(run: &RecordedRun, pinned: &PinnedCase, kind: CheckKind) -> bool {
+    match kind {
+        CheckKind::RequiredFacts => pinned
+            .case()
+            .required_facts()
+            .iter()
+            .all(|fact| run.output.contains(fact)),
+        CheckKind::RequiredTools => pinned
+            .pin()
+            .required_tools()
+            .iter()
+            .all(|tool| run.tools.contains(tool)),
+        CheckKind::Trajectory => {
+            is_ordered_subsequence(pinned.pin().required_trajectory(), &run.trajectory)
+        }
+        CheckKind::Latency => pinned
+            .pin()
+            .latency_ceiling()
+            .is_some_and(|ceiling| run.elapsed <= ceiling),
     }
-    Some(satisfied(required))
 }
 
 fn is_ordered_subsequence(required: &[String], actual: &[String]) -> bool {

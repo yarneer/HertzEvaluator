@@ -12,13 +12,18 @@ fn main() -> ExitCode {
         };
     }
 
+    // Exit 0 means the probe demonstrated what it set out to, including the
+    // not-found error it asks for on purpose. Exiting 1 on that path too would
+    // leave the code saying nothing: a reader could not tell the demonstration
+    // from the probe breaking, which is the conflation `hertz` keeps out of its
+    // own exit codes by never giving a verdict a code at or above 64.
     match demonstrate_not_found() {
         Err(StoreError::NotFound(id)) => {
-            eprintln!("not-found error for forged id {id}");
-            ExitCode::FAILURE
+            println!("not-found error for forged id: {id}");
+            ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("unexpected store error: {error}");
+            eprintln!("expected a not-found error, got: {error}");
             ExitCode::FAILURE
         }
         Ok(()) => {

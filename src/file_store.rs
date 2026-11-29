@@ -1,34 +1,82 @@
 use crate::{
-    score::restore_scorecard, store::sorted_ids, Case, CaseId, CasePromotion, CaseStore, CheckKind,
-    CheckOutcome, Scorecard, ScorecardStore, StoreError,
+    encoding::{put_string, put_strings, put_u64},
+    promotion::require_a_stated_requirement,
+    store::sorted,
+    Approval, Case, CaseId, CaseStore, CheckOutcome, Pin, PinId, PinPromotion, PinStore,
+    PinnedCase, Scorecard, ScorecardStore, StoreError,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::Path,
+    time::Duration,
 };
 
-const MAGIC: &[u8] = b"HERTZ-FILE-2\n";
+const MAGIC: &[u8] = b"HERTZ-FILE-3\n";
+const MAGIC_V2: &[u8] = b"HERTZ-FILE-2\n";
 const MAGIC_V1: &[u8] = b"HERTZ-FILE-1\n";
 const CASE: u8 = 1;
 const APPROVE: u8 = 2;
 const DEMOTE: u8 = 3;
 const SCORECARD: u8 = 4;
+const PIN: u8 = 5;
+const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
-/// A durable case, promotion, and scorecard store backed by one append-only file.
+/// A durable case, pin, promotion, and scorecard store backed by one
+/// append-only file.
 ///
-/// Scorecard records store one byte per check for the check category and one
-/// for its [`CheckOutcome`]: `0` not evaluated, `1` passed, `2` failed. Format
-/// version 1 stored a passed flag instead and could not tell a check that
-/// passed a stated requirement from one that had no requirement to check, so
-/// [`FileStore::open`] rejects a version-1 file rather than reinterpreting its
-/// flags.
+/// Every integer is big-endian and every string is a `u64` byte length followed
+/// by its UTF-8 bytes. A list is a `u64` count followed by that many strings.
+///
+/// - `CASE` holds `id[32]`, the wording, and the required facts.
+/// - `PIN` holds `id[32] case[32] tools trajectory ceiling`, where `ceiling` is
+///   `0`, or `1` followed by whole seconds as a `u64` and sub-second
+///   nanoseconds as a `u32`. Replay recomputes the pin's address from its
+///   content and refuses a mismatch, and refuses a pin whose case has not been
+///   replayed, so a stored pin can neither dangle nor lie about its id.
+/// - `APPROVE` and `DEMOTE` hold `pin[32]`. Replay resolves the pin to its
+///   case, so `prod` holds one pin per case and an approval cannot name a case
+///   whose requirements were never recorded.
+/// - `SCORECARD` holds the name, a case count, and then `pin[32]` with one
+///   [`CheckOutcome`] byte per check in [`crate::CheckKind::ALL`] order: `0`
+///   not evaluated, `1` passed, `2` failed. The record carries no check
+///   category, because position in that one list is the category, and no case
+///   id, because the case is the one its pin names.
+///
+/// Version 2 is refused rather than migrated: its scorecards carried no pin, so
+/// there is no honest pin to give them. Version 1 is refused for the older
+/// reason that its scorecards could not tell a check that passed a stated
+/// requirement from one that had no requirement to check.
+///
+/// # Concurrent access
+///
+/// Reads and writes both take an exclusive advisory lock on `store.bin` for the
+/// duration of one whole-log read or one record append, and an append is synced
+/// before the lock is released. This is a correctness requirement and not a
+/// performance one.
+///
+/// The failure it was measured against is at creation: two writers opening a
+/// fresh store both see an empty file and both write the header, and the second
+/// header replays as an unknown record type, leaving a store neither can open.
+/// Writing the header inside the lock is what prevents it.
+///
+/// Records are also not length-prefixed, so a split append would produce a log
+/// no reader can replay. That one is defence rather than a reproduction: a
+/// `write_all` of a record this size was not observed to split here, and the
+/// concurrency test does not demonstrate it. It remains sound for larger records
+/// and for filesystems that split writes.
+///
+/// The lock is released when the operation finishes, and the operating system
+/// releases it if the process dies, so a killed writer cannot wedge the store.
+/// Each handle still replays into its own in-memory view, so a handle does not
+/// see another handle's later writes until it is reopened.
 #[derive(Debug)]
 pub struct FileStore {
     file: File,
     cases: HashMap<CaseId, Case>,
-    prod: HashSet<CaseId>,
+    pins: HashMap<PinId, Pin>,
+    prod: BTreeMap<CaseId, PinId>,
     scorecards: HashMap<String, Scorecard>,
 }
 
@@ -37,15 +85,25 @@ impl FileStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
         fs::create_dir_all(path).map_err(io_error)?;
-        let file_path = path.join("store.bin");
-        if !file_path.exists() {
-            fs::write(&file_path, MAGIC).map_err(io_error)?;
-        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path.join("store.bin"))
+            .map_err(io_error)?;
 
-        let bytes = fs::read(&file_path).map_err(io_error)?;
+        let bytes = locked(&mut file, read_whole_log)?;
         let mut reader = Reader::new(&bytes);
         match reader.take(MAGIC.len())? {
             header if header == MAGIC => {}
+            header if header == MAGIC_V2 => {
+                return Err(StoreError::UnsupportedFormat(
+                    "store.bin was written by format version 2, whose approvals \
+                     named a bare case and whose scorecards named no pin, so its \
+                     tool, trajectory and latency requirements were never recorded"
+                        .to_owned(),
+                ))
+            }
             header if header == MAGIC_V1 => {
                 return Err(StoreError::UnsupportedFormat(
                     "store.bin was written by format version 1, whose scorecards \
@@ -57,16 +115,26 @@ impl FileStore {
         }
 
         let mut store = Self {
-            file: OpenOptions::new()
-                .append(true)
-                .open(file_path)
-                .map_err(io_error)?,
+            file,
             cases: HashMap::new(),
-            prod: HashSet::new(),
+            pins: HashMap::new(),
+            prod: BTreeMap::new(),
             scorecards: HashMap::new(),
         };
         while !reader.is_empty() {
-            store.replay(reader.byte()?, &mut reader)?;
+            let tag = reader.byte()?;
+            // A failure here is the stored log being wrong, not the caller
+            // naming something that is missing. Replay reuses `PinNotFound` for
+            // a scorecard record that names an unregistered pin, and a caller
+            // facing that variant is told to check the id it passed. Anything
+            // raised while reading the log is reclassified, so a corrupt store
+            // always reads as a corrupt store.
+            store
+                .replay(tag, &mut reader)
+                .map_err(|error| match error {
+                    StoreError::InvalidData(_) | StoreError::UnsupportedFormat(_) => error,
+                    other => StoreError::InvalidData(other.to_string()),
+                })?;
         }
         Ok(store)
     }
@@ -95,30 +163,71 @@ impl FileStore {
                     }
                 }
             }
-            APPROVE | DEMOTE => {
-                let id = reader.id()?;
-                if !self.cases.contains_key(&id) {
-                    return Err(invalid("promotion references an unknown case"));
+            PIN => {
+                let id = reader.pin_id()?;
+                let case = reader.id()?;
+                let tools = reader.strings()?;
+                let trajectory = reader.strings()?;
+                let ceiling = reader.ceiling()?;
+                if !self.cases.contains_key(&case) {
+                    return Err(invalid("stored pin references an unknown case"));
                 }
+                let pin = Pin::new(case, tools, trajectory, ceiling);
+                if pin.id() != id {
+                    return Err(invalid("stored pin id does not match its content"));
+                }
+                match self.pins.get(&id) {
+                    Some(existing) if existing != &pin => {
+                        return Err(StoreError::PinHashCollision(id));
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.pins.insert(id, pin);
+                    }
+                }
+            }
+            APPROVE | DEMOTE => {
+                let id = reader.pin_id()?;
+                let Some(pin) = self.pins.get(&id).cloned() else {
+                    return Err(invalid("promotion references an unknown pin"));
+                };
+                let case = pin.case_id();
                 if tag == APPROVE {
-                    self.prod.insert(id);
-                } else {
-                    self.prod.remove(&id);
+                    // `approve` refuses a pin that states no requirement, and
+                    // replay has to refuse it too. Every other promotion rule
+                    // here is enforced on the read path as well as the write
+                    // path; leaving this one out made the log a second,
+                    // unguarded entrance to `prod`, through which a pin that
+                    // can only ever score as no evidence became part of a
+                    // suite.
+                    let Some(content) = self.cases.get(&case).cloned() else {
+                        return Err(invalid("promotion references an unknown case"));
+                    };
+                    if require_a_stated_requirement(&PinnedCase::new(pin, content)).is_err() {
+                        return Err(invalid(
+                            "promotion approves a pin that states no requirement",
+                        ));
+                    }
+                    self.prod.insert(case, id);
+                } else if self.prod.get(&case) == Some(&id) {
+                    self.prod.remove(&case);
                 }
             }
             SCORECARD => {
                 let name = reader.string()?;
-                let count = reader.count(40)?;
-                let mut cases = Vec::with_capacity(count);
+                let count = reader.count(36)?;
+                let mut rows = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let id = reader.id()?;
-                    let mut checks = [(CheckKind::RequiredFacts, CheckOutcome::NotEvaluated); 4];
-                    for check in &mut checks {
-                        *check = (reader.kind()?, reader.outcome()?);
+                    let pin = reader.pin_id()?;
+                    let mut outcomes = [CheckOutcome::NotEvaluated; 4];
+                    for outcome in &mut outcomes {
+                        *outcome = reader.outcome()?;
                     }
-                    cases.push((id, checks));
+                    rows.push((self.load_pinned(&pin)?, outcomes));
                 }
-                self.scorecards.insert(name, restore_scorecard(cases));
+                let scorecard =
+                    Scorecard::restore(rows).map_err(|error| invalid(error.to_string()))?;
+                self.scorecards.insert(name, scorecard);
             }
             _ => return Err(invalid("unknown record type")),
         }
@@ -126,8 +235,40 @@ impl FileStore {
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
-        self.file.write_all(bytes).map_err(io_error)
+        locked(&mut self.file, |file| {
+            file.write_all(bytes).map_err(io_error)?;
+            file.sync_data().map_err(io_error)
+        })
     }
+}
+
+/// Runs one operation holding the exclusive lock, and releases it either way.
+///
+/// Releasing on the error path matters: a failed append must not leave the
+/// store locked against the next operation in this process.
+fn locked<T>(
+    file: &mut File,
+    operation: impl FnOnce(&mut File) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    file.lock().map_err(io_error)?;
+    let result = operation(file);
+    let unlocked = file.unlock().map_err(io_error);
+    result.and_then(|value| unlocked.map(|()| value))
+}
+
+/// Reads the whole log, writing the header first when the file is new.
+///
+/// Creating the header here rather than before opening the file keeps it inside
+/// the lock, so two processes opening a fresh store cannot both write it.
+fn read_whole_log(file: &mut File) -> Result<Vec<u8>, StoreError> {
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_error)?;
+    if bytes.is_empty() {
+        file.write_all(MAGIC).map_err(io_error)?;
+        file.sync_data().map_err(io_error)?;
+        bytes.extend_from_slice(MAGIC);
+    }
+    Ok(bytes)
 }
 
 impl CaseStore for FileStore {
@@ -141,10 +282,10 @@ impl CaseStore for FileStore {
 
         let mut record = vec![CASE];
         record.extend_from_slice(&id.digest());
-        encode_string(&mut record, case.wording());
+        put_string(&mut record, case.wording());
         encode_u64(&mut record, case.required_facts().len())?;
         for fact in case.required_facts() {
-            encode_string(&mut record, fact);
+            put_string(&mut record, fact);
         }
         self.append(&record)?;
         self.cases.insert(id, case);
@@ -156,41 +297,87 @@ impl CaseStore for FileStore {
     }
 
     fn registered(&self) -> Vec<CaseId> {
-        sorted_ids(self.cases.keys())
+        sorted(self.cases.keys())
     }
 }
 
-impl CasePromotion for FileStore {
-    fn approve(&mut self, id: &CaseId) -> Result<(), StoreError> {
-        if !self.cases.contains_key(id) {
-            return Err(StoreError::NotFound(*id));
+impl PinStore for FileStore {
+    fn register_pin(&mut self, pin: Pin) -> Result<PinId, StoreError> {
+        if !self.cases.contains_key(&pin.case_id()) {
+            return Err(StoreError::NotFound(pin.case_id()));
         }
-        if self.prod.contains(id) {
-            return Ok(());
+        let id = pin.id();
+        match self.pins.get(&id) {
+            Some(existing) if existing != &pin => return Err(StoreError::PinHashCollision(id)),
+            Some(_) => return Ok(id),
+            None => {}
+        }
+
+        let mut record = vec![PIN];
+        record.extend_from_slice(&id.digest());
+        record.extend_from_slice(&pin.case_id().digest());
+        put_strings(&mut record, pin.required_tools());
+        put_strings(&mut record, pin.required_trajectory());
+        match pin.latency_ceiling() {
+            None => record.push(0),
+            Some(ceiling) => {
+                record.push(1);
+                put_u64(&mut record, ceiling.as_secs());
+                record.extend_from_slice(&ceiling.subsec_nanos().to_be_bytes());
+            }
+        }
+        self.append(&record)?;
+        self.pins.insert(id, pin);
+        Ok(id)
+    }
+
+    fn load_pin(&self, id: &PinId) -> Result<Pin, StoreError> {
+        self.pins
+            .get(id)
+            .cloned()
+            .ok_or(StoreError::PinNotFound(*id))
+    }
+
+    fn pins(&self) -> Vec<PinId> {
+        sorted(self.pins.keys())
+    }
+}
+
+impl PinPromotion for FileStore {
+    fn approve(&mut self, id: &PinId) -> Result<Approval, StoreError> {
+        let pinned = self.load_pinned(id)?;
+        require_a_stated_requirement(&pinned)?;
+        let case = pinned.case_id();
+        if self.prod.get(&case) == Some(id) {
+            return Ok(Approval::Unchanged);
         }
         let mut record = vec![APPROVE];
         record.extend_from_slice(&id.digest());
         self.append(&record)?;
-        self.prod.insert(*id);
-        Ok(())
+        Ok(match self.prod.insert(case, *id) {
+            None => Approval::Added,
+            Some(previous) => Approval::Superseded(previous),
+        })
     }
 
-    fn demote(&mut self, id: &CaseId) -> Result<(), StoreError> {
-        if !self.cases.contains_key(id) {
-            return Err(StoreError::NotFound(*id));
-        }
-        if !self.prod.contains(id) {
+    fn demote(&mut self, id: &PinId) -> Result<(), StoreError> {
+        let case = self.load_pin(id)?.case_id();
+        if self.prod.get(&case) != Some(id) {
             return Ok(());
         }
         let mut record = vec![DEMOTE];
         record.extend_from_slice(&id.digest());
         self.append(&record)?;
-        self.prod.remove(id);
+        self.prod.remove(&case);
         Ok(())
     }
 
-    fn prod(&self) -> &HashSet<CaseId> {
-        &self.prod
+    fn approved(&self, case: &CaseId) -> Option<PinId> {
+        self.prod.get(case).copied()
+    }
+
+    fn prod(&self) -> Vec<PinId> {
+        self.prod.values().copied().collect()
     }
 }
 
@@ -199,24 +386,32 @@ impl ScorecardStore for FileStore {
         // Saving a scorecard that is already stored under this name appends
         // nothing, the same way `register` and `approve` already return early
         // on a repeat. Without this the log grows on every re-score, and a gate
-        // re-scores on every run: the experiment measured 884 bytes per repeat
-        // of a 13-case suite, with no reclaim. A *different* scorecard under the
-        // same name still appends, because replay takes the last record, which
-        // is how an overwrite works.
+        // re-scores on every run, with no reclaim. Measured on this format: a
+        // one-case scorecard under a five-character name appends 58 bytes, 36
+        // of them the case, so a 13-case suite appends 490. The 884 bytes the
+        // earlier comment quoted was measured against format 2, whose record
+        // carried a kind byte per check and a stored case id; this change made
+        // the number wrong. A *different* scorecard under the same name still
+        // appends, because replay takes the last record, which is how an
+        // overwrite works.
         //
         // `InMemoryStore` needs no such guard: inserting an equal value into
         // its map is already a no-op, so the two backends stay in step.
+        for case in scorecard.cases() {
+            if !self.pins.contains_key(&case.pin_id()) {
+                return Err(StoreError::PinNotFound(case.pin_id()));
+            }
+        }
         if self.scorecards.get(name) == Some(scorecard) {
             return Ok(());
         }
 
         let mut record = vec![SCORECARD];
-        encode_string(&mut record, name);
+        put_string(&mut record, name);
         encode_u64(&mut record, scorecard.cases().len())?;
         for case in scorecard.cases() {
-            record.extend_from_slice(&case.case_id().digest());
+            record.extend_from_slice(&case.pin_id().digest());
             for check in case.checks() {
-                record.push(kind_byte(check.kind()));
                 record.push(outcome_byte(check.outcome()));
             }
         }
@@ -233,24 +428,10 @@ impl ScorecardStore for FileStore {
     }
 }
 
-fn encode_string(encoded: &mut Vec<u8>, value: &str) {
-    encoded.extend_from_slice(&(value.len() as u64).to_be_bytes());
-    encoded.extend_from_slice(value.as_bytes());
-}
-
 fn encode_u64(encoded: &mut Vec<u8>, value: usize) -> Result<(), StoreError> {
     let value = u64::try_from(value).map_err(|_| invalid("value is too large to store"))?;
-    encoded.extend_from_slice(&value.to_be_bytes());
+    put_u64(encoded, value);
     Ok(())
-}
-
-fn kind_byte(kind: CheckKind) -> u8 {
-    match kind {
-        CheckKind::RequiredFacts => 0,
-        CheckKind::RequiredTools => 1,
-        CheckKind::Trajectory => 2,
-        CheckKind::Latency => 3,
-    }
 }
 
 fn outcome_byte(outcome: CheckOutcome) -> u8 {
@@ -327,13 +508,42 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    fn kind(&mut self) -> Result<CheckKind, StoreError> {
+    fn pin_id(&mut self) -> Result<PinId, StoreError> {
+        Ok(PinId::from_digest(
+            self.take(32)?
+                .try_into()
+                .map_err(|_| invalid("invalid pin id"))?,
+        ))
+    }
+
+    fn strings(&mut self) -> Result<Vec<String>, StoreError> {
+        let count = self.count(8)?;
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            values.push(self.string()?);
+        }
+        Ok(values)
+    }
+
+    /// Reads an optional latency ceiling, rejecting a nanosecond field that
+    /// would carry into the seconds field and so could not have been written by
+    /// a [`Duration`].
+    fn ceiling(&mut self) -> Result<Option<Duration>, StoreError> {
         match self.byte()? {
-            0 => Ok(CheckKind::RequiredFacts),
-            1 => Ok(CheckKind::RequiredTools),
-            2 => Ok(CheckKind::Trajectory),
-            3 => Ok(CheckKind::Latency),
-            _ => Err(invalid("unknown check kind")),
+            0 => Ok(None),
+            1 => {
+                let seconds = self.u64()?;
+                let nanoseconds = u32::from_be_bytes(
+                    self.take(4)?
+                        .try_into()
+                        .map_err(|_| invalid("invalid latency ceiling"))?,
+                );
+                if nanoseconds >= NANOS_PER_SECOND {
+                    return Err(invalid("latency ceiling nanoseconds out of range"));
+                }
+                Ok(Some(Duration::new(seconds, nanoseconds)))
+            }
+            _ => Err(invalid("unknown latency ceiling tag")),
         }
     }
 
