@@ -54,13 +54,23 @@ const NANOS_PER_SECOND: u32 = 1_000_000_000;
 /// Reads and writes both take an exclusive advisory lock on `store.bin` for the
 /// duration of one whole-log read or one record append, and an append is synced
 /// before the lock is released. This is a correctness requirement and not a
-/// performance one. Records are not length-prefixed, so two interleaved appends
-/// do not race to be the last record, they produce a log that neither writer
-/// can replay, and an unlocked reader can replay half of a record that is still
-/// being written. The lock is released when the operation finishes and the
-/// operating system releases it if the process dies, so a killed writer cannot
-/// wedge the store. Each handle still replays into its own in-memory view, so a
-/// handle does not see another handle's later writes until it is reopened.
+/// performance one.
+///
+/// The failure it was measured against is at creation: two writers opening a
+/// fresh store both see an empty file and both write the header, and the second
+/// header replays as an unknown record type, leaving a store neither can open.
+/// Writing the header inside the lock is what prevents it.
+///
+/// Records are also not length-prefixed, so a split append would produce a log
+/// no reader can replay. That one is defence rather than a reproduction: a
+/// `write_all` of a record this size was not observed to split here, and the
+/// concurrency test does not demonstrate it. It remains sound for larger records
+/// and for filesystems that split writes.
+///
+/// The lock is released when the operation finishes, and the operating system
+/// releases it if the process dies, so a killed writer cannot wedge the store.
+/// Each handle still replays into its own in-memory view, so a handle does not
+/// see another handle's later writes until it is reopened.
 #[derive(Debug)]
 pub struct FileStore {
     file: File,
