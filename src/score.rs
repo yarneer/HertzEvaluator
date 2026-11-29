@@ -154,6 +154,11 @@ impl CaseScore {
     pub fn passed_checks(&self) -> usize {
         self.checks.iter().filter(|check| check.passed()).count()
     }
+
+    /// Returns how many checks missed a stated requirement.
+    pub fn failed_checks(&self) -> usize {
+        self.checks.iter().filter(|check| check.failed()).count()
+    }
 }
 
 /// Deterministic results for one recorded run and a pinned set of cases.
@@ -185,6 +190,15 @@ impl Scorecard {
     /// Returns how many checks passed a stated requirement.
     pub fn passed_checks(&self) -> usize {
         self.cases.iter().map(CaseScore::passed_checks).sum()
+    }
+
+    /// Returns how many checks missed a stated requirement.
+    ///
+    /// A gate that reads only a comparison needs this, because a delta
+    /// describes the two runs and not the candidate: failing exactly what the
+    /// baseline failed is no change and still a failure.
+    pub fn failed_checks(&self) -> usize {
+        self.cases.iter().map(CaseScore::failed_checks).sum()
     }
 
     /// Rebuilds a stored scorecard, trusting nothing the bytes claim.

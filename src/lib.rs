@@ -68,13 +68,30 @@
 //!
 //! Counting only true passes leaves the count dependent on what each scorecard
 //! stated a requirement for. Two scorecards therefore carry a passed-check
-//! delta only when they judged the same things: the same cases, and for each
-//! case the same set of evaluated checks. Otherwise [`compare_scorecards`]
-//! reports [`ComparisonOutcome::Incomparable`] with the [`Incomparability`]
-//! that applies, and there is no direction to read. This is what keeps a
-//! withdrawn requirement, which lowers the count without the run changing a
-//! byte, from reading as a regression, and a newly stated one from reading as
-//! an improvement or as no change at all.
+//! delta only when they judged the same things, which means each case was
+//! scored against the same pin. Different cases give
+//! [`Incomparability::CaseSetDiffers`]. The same cases scored against a
+//! different pin give [`Incomparability::StatedRequirementsDiffer`], whether
+//! that pin withdrew a requirement, stated a new one, or changed one's value.
+//! Otherwise there is no direction to read. This is what keeps a withdrawn
+//! requirement, which lowers the count without the run changing a byte, from
+//! reading as a regression, a newly stated one from reading as an improvement,
+//! and a tightened one from reading as either.
+//!
+//! A delta is not a verdict on the candidate. A candidate that fails exactly
+//! what the baseline failed is [`ComparisonOutcome::Unchanged`], which is the
+//! truth about the delta and not an open gate, so
+//! [`ComparisonReport::candidate_failed_checks`] travels beside the outcome and
+//! a caller that gates on the comparison alone must read it.
+//!
+//! # Re-baselining
+//!
+//! Nothing content-addresses a recorded run, so a named scorecard is not a
+//! self-sufficient baseline. After any requirement edit, the one repair for an
+//! incomparable pair is to re-score the baseline's recorded run under the new
+//! pins, which means a harness has to keep the recorded run bytes and not only
+//! the scorecard. `hertz score --run baseline.run --save baseline` is the
+//! supported path.
 
 mod case;
 mod compare;
@@ -717,6 +734,110 @@ mod tests {
         );
         assert_eq!(report.baseline_passed_checks(), Some(3));
         assert_eq!(report.candidate_passed_checks(), 2);
+    }
+
+    /// Tightening a requirement is not the run getting worse.
+    ///
+    /// Measured on the code before pins were addressed: one case, one recorded
+    /// run, and two pins differing only in that the candidate's requires one
+    /// more tool. Both pins evaluated the same two checks, so the evaluated
+    /// surfaces matched and the pair was compared, and a suite change was read
+    /// off as `Regressed: baseline=2 candidate=1`. The run had not changed a
+    /// byte. Comparing by pin identity is what removes that reading.
+    #[test]
+    fn tightening_a_requirement_is_not_a_regression() {
+        let mut store = InMemoryStore::new();
+        let case = Case::new(
+            "Evaluate a run recorded before the tool list was tightened.",
+            ["The regression suite passed."],
+        );
+        let lenient = pin_case(&mut store, case.clone(), ["search"], NO_REQUIREMENT, None);
+        let stricter = pin_case(&mut store, case, ["search", "report"], NO_REQUIREMENT, None);
+        let run = RecordedRun::new(
+            "The regression suite passed.",
+            ["search"],
+            NO_REQUIREMENT,
+            Duration::from_millis(80),
+        );
+
+        let baseline = score_run(&run, &[lenient]);
+        let candidate = score_run(&run, &[stricter]);
+
+        assert_eq!(baseline.evaluated_checks(), 2);
+        assert_eq!(baseline.passed_checks(), 2);
+        assert_eq!(candidate.evaluated_checks(), 2);
+        assert_eq!(candidate.passed_checks(), 1);
+        assert_eq!(
+            candidate.cases()[0].case_id(),
+            baseline.cases()[0].case_id(),
+            "the case must be the only thing both sides share"
+        );
+
+        let report = compare_scorecards(&candidate, Some(&baseline));
+
+        assert_ne!(report.outcome(), ComparisonOutcome::Regressed);
+        assert_eq!(
+            report.outcome(),
+            ComparisonOutcome::Incomparable(Incomparability::StatedRequirementsDiffer)
+        );
+    }
+
+    /// No change in the delta is not an open gate.
+    ///
+    /// Measured on `58af9cf`: a candidate that fails exactly what the baseline
+    /// failed compares as `Unchanged`, because the comparison counts passes on
+    /// both sides and they are equal. A harness that read only the outcome
+    /// shipped a run with a missed requirement. The comparison is right about
+    /// the delta, so the repair is that the candidate's own counts travel with
+    /// it and a caller can see the failure without holding the scorecard.
+    #[test]
+    fn an_unchanged_delta_still_reports_the_candidate_failed_a_requirement() {
+        let mut store = InMemoryStore::new();
+        let case = Case::new(
+            "Evaluate a run that keeps missing one required fact.",
+            ["The regression suite passed."],
+        );
+        let pinned = pin_case(&mut store, case, ["search"], NO_REQUIREMENT, None);
+        let baseline = score_run(
+            &RecordedRun::new(
+                "No result was recorded.",
+                ["search"],
+                NO_REQUIREMENT,
+                Duration::from_millis(80),
+            ),
+            std::slice::from_ref(&pinned),
+        );
+        let candidate = score_run(
+            &RecordedRun::new(
+                "Still no result was recorded.",
+                ["search"],
+                NO_REQUIREMENT,
+                Duration::from_millis(80),
+            ),
+            std::slice::from_ref(&pinned),
+        );
+
+        let report = compare_scorecards(&candidate, Some(&baseline));
+
+        assert!(!candidate.passed());
+        assert_eq!(candidate.failed_checks(), 1);
+        assert_eq!(report.outcome(), ComparisonOutcome::Unchanged);
+        assert_eq!(report.candidate_failed_checks(), 1);
+        assert_eq!(report.candidate_evaluated_checks(), 2);
+        assert_eq!(report.candidate_passed_checks(), 1);
+    }
+
+    /// A comparison that judged nothing says so in its own counts.
+    #[test]
+    fn a_comparison_of_empty_scorecards_reports_no_evaluated_checks() {
+        let empty = score_run(&passing_run(), &[]);
+
+        let report = compare_scorecards(&empty, Some(&empty));
+
+        assert!(!empty.passed());
+        assert_eq!(report.outcome(), ComparisonOutcome::Unchanged);
+        assert_eq!(report.candidate_evaluated_checks(), 0);
+        assert_eq!(report.candidate_failed_checks(), 0);
     }
 
     #[test]
