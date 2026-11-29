@@ -1315,7 +1315,7 @@ mod tests {
             ["plan", "search", "report"],
             Some(Duration::from_millis(100)),
         );
-        let scorecard = score_run(&passing_run(), &[approved.clone()]);
+        let scorecard = score_run(&passing_run(), std::slice::from_ref(&approved));
         store.save_scorecard("candidate", &scorecard).unwrap();
         (approved.pin_id(), unapproved.pin_id(), scorecard)
     }
