@@ -315,24 +315,31 @@ fn scored_status(scorecard: &Scorecard) -> Status {
     }
 }
 
-/// A comparison's status, which is not its outcome.
+/// A comparison's status, which is not its outcome. Arm order is the precedence.
 ///
-/// The candidate's own verdict is consulted first. A candidate that fails
-/// exactly what the baseline failed is `Unchanged`, which is the truth about
-/// the delta and not an open gate, so a harness that calls only `compare` would
-/// otherwise read exit `0` and ship a failing run. The outcome still travels in
-/// the JSON, so nothing the library distinguished is lost.
+/// A regression comes first, and it always implies a failed check rather than
+/// merely coexisting with one: a delta is only reported when both scorecards
+/// were scored against the same pins, the same pin states the same
+/// requirements, and per case passed plus failed equals evaluated. So a
+/// candidate that passed fewer than the baseline must have failed at least one
+/// check. Reporting the failure instead would therefore make `Regressed`
+/// unreachable and leave the documented exit code `1` dead, which is what the
+/// first version of this function did.
+///
+/// The candidate's own verdict comes next, ahead of the remaining outcomes. A
+/// candidate that fails exactly what the baseline failed is `Unchanged`, which
+/// is the truth about the delta and not an open gate, so a harness that calls
+/// only `compare` would otherwise read exit `0` and ship a failing run. Zero
+/// evaluated checks follows, and cannot collide with the line above it because
+/// failed checks are a subset of evaluated ones. The outcome always travels in
+/// the JSON, so nothing the library distinguished is lost to the coarsening.
 fn compared_status(report: &ComparisonReport, allow_first_run: bool) -> Status {
-    if report.candidate_failed_checks() > 0 {
-        return Status::CheckFailed;
-    }
-    if report.candidate_evaluated_checks() == 0 {
-        return Status::NoEvidence;
-    }
     match report.outcome() {
+        ComparisonOutcome::Regressed => Status::Regressed,
+        _ if report.candidate_failed_checks() > 0 => Status::CheckFailed,
+        _ if report.candidate_evaluated_checks() == 0 => Status::NoEvidence,
         ComparisonOutcome::Improved => Status::Improved,
         ComparisonOutcome::Unchanged => Status::Unchanged,
-        ComparisonOutcome::Regressed => Status::Regressed,
         ComparisonOutcome::Incomparable(_) => Status::Incomparable,
         ComparisonOutcome::FirstRun if allow_first_run => Status::FirstRunAllowed,
         ComparisonOutcome::FirstRun => Status::FirstRun,
@@ -450,6 +457,19 @@ one that did not change. 1 regressed. 2 incomparable. 3 no baseline yet, which
 stated requirement failed. 5 no evidence. 64 and above mean this tool failed
 and reached no verdict, never a verdict about a run: 64 usage, 65 undecodable
 input, 66 a missing input, 74 an I/O or store failure.
+
+When more than one applies, compare reports the first of these: 1 regressed,
+then 4 a stated requirement failed, then 5 no evidence, then the outcome. So 1
+means the candidate failed and is worse than the baseline, and 4 means it
+failed without being worse. A failing candidate reports its own failure even
+when the suite changed, so that re-baselining cannot quietly enshrine it.
+
+--wording-file and --fact-file drop exactly one trailing line ending, so that a
+file holding the same text as --wording reaches the same content address; an
+editor appends a newline and the two flags would otherwise never agree. Only
+one is dropped, so a file whose text ends in a single newline addresses the
+same as one with none, and a file ending in two blank-separated newlines does
+not.
 
 One newline-terminated hertz-report-v1 JSON object goes to stdout. Its status
 field carries every state the library distinguishes, including the ones the
@@ -622,17 +642,33 @@ mod tests {
     /// failed. Consulting the candidate's own verdict first therefore reports
     /// `4`, and `compare` never reaches `1`.
     #[test]
-    fn under_one_pin_a_regression_is_always_a_newly_failed_check_so_compare_reports_four() {
+    fn a_regression_outranks_the_failed_check_it_always_contains() {
         let candidate = score(&["search"], &[], Some(100), &failing());
         let baseline = score(&["search"], &[], Some(100), &passing());
         let report = compare_scorecards(&candidate, Some(&baseline));
 
+        // The algebra worth not rediscovering: a delta is only reported for the
+        // same pins, the same pin states the same requirements, and per case
+        // passed plus failed equals evaluated. So passing fewer than the
+        // baseline forces a failed check, and ranking the failure first would
+        // leave exit code 1 unreachable.
         assert_eq!(report.outcome(), ComparisonOutcome::Regressed);
         assert_eq!(report.candidate_failed_checks(), 1);
         assert_eq!(
             report.candidate_evaluated_checks(),
             baseline.evaluated_checks()
         );
+        assert_eq!(compared_status(&report, false), Status::Regressed);
+        assert_eq!(compared_status(&report, false).code(), 1);
+    }
+
+    #[test]
+    fn a_failing_candidate_that_is_no_worse_than_the_baseline_reports_the_failure() {
+        let failed = score(&["search"], &[], Some(100), &failing());
+        let report = compare_scorecards(&failed, Some(&failed));
+
+        assert_eq!(report.outcome(), ComparisonOutcome::Unchanged);
+        assert_eq!(report.candidate_failed_checks(), 1);
         assert_eq!(compared_status(&report, false), Status::CheckFailed);
         assert_eq!(compared_status(&report, false).code(), 4);
     }
@@ -777,6 +813,15 @@ mod tests {
                 },
             ),
             (
+                "compare-regressed",
+                Outcome::Compared {
+                    report: compare_scorecards(&failed, Some(&passed)),
+                    candidate: failed.clone(),
+                    baseline: Some(passed.clone()),
+                    allow_first_run: false,
+                },
+            ),
+            (
                 "compare-checkfailed",
                 Outcome::Compared {
                     report: compare_scorecards(&failed, Some(&failed)),
@@ -914,6 +959,10 @@ mod tests {
             (
                 "compare-unchanged",
                 r#"{"format":"hertz-report-v1","command":"compare","status":"Unchanged","code":0,"outcome":"Unchanged","incomparability":null,"baseline_passed_checks":3,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+            ),
+            (
+                "compare-regressed",
+                r#"{"format":"hertz-report-v1","command":"compare","status":"Regressed","code":1,"outcome":"Regressed","incomparability":null,"baseline_passed_checks":3,"candidate_passed_checks":2,"candidate_failed_checks":1,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
             ),
             (
                 "compare-checkfailed",
