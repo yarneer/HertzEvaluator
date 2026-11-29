@@ -21,8 +21,8 @@ mod status;
 
 use args::{Command, Failure, Suite};
 use hertz_evaluator::{
-    compare_scorecards, score_run, CaseStore, FileStore, Pin, PinPromotion, PinStore, Scorecard,
-    ScorecardStore, StoreError,
+    compare_scorecards, score_run, CaseStore, FileStore, Pin, PinPromotion, PinStore, RunStore,
+    Scorecard, ScorecardStore, StoreError,
 };
 use json::Object;
 use report::{Listing, Outcome};
@@ -170,7 +170,9 @@ fn execute(
             }
             .map_err(Failure::Store)?;
             let scorecard = score_run(&run, &pinned);
+            let run_id = run.id();
             if let Some(name) = &save {
+                store.record_run(run).map_err(Failure::Store)?;
                 store
                     .save_scorecard(name, &scorecard)
                     .map_err(Failure::Store)?;
@@ -179,7 +181,7 @@ fn execute(
                 Some(store),
                 Outcome::Scored {
                     scorecard,
-                    run: run.id(),
+                    run: run_id,
                     saved: save,
                 },
             ))

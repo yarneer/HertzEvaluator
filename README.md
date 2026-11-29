@@ -20,7 +20,7 @@ Version `0.1.0`, `publish = false`. One dependency, `sha2`. Ships a library and
 a `hertz` binary for CI harnesses.
 
 ```bash
-cargo test                                # 137 tests: library, binary, integration
+cargo test                                # 144 tests: library, binary, integration
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
@@ -113,11 +113,11 @@ which fails, and a false failure is indistinguishable from a real one.
 ### Re-baselining
 
 A recorded run has an address, and the `score` report prints it as `run`. The
-store does not keep the run yet, so a saved scorecard is still not a
-self-sufficient baseline. After any requirement edit the two scorecards were
-judged against different pins and `compare` reports `2`. Repair it by re-scoring
-the baseline's recorded run under the new pins, which is why the harness still
-has to keep those bytes:
+store keeps the run of every scorecard saved with `--save`. A saved scorecard
+does not yet name its run, so it is still not a self-sufficient baseline. After
+any requirement edit the two scorecards were judged against different pins and
+`compare` reports `2`. Repair it by re-scoring the baseline's recorded run under
+the new pins, which is why the harness still has to keep those bytes:
 
 ```bash
 hertz score --store .hertz --run baseline.run --save baseline
@@ -232,21 +232,27 @@ scorecards incomparable, which is what forces the re-baseline above.
 
 ## Storage
 
-Two backends behind `CaseStore`, `PinStore`, `PinPromotion` and
+Two backends behind `CaseStore`, `PinStore`, `RunStore`, `PinPromotion` and
 `ScorecardStore`: `InMemoryStore`, and `FileStore` over one append-only
 `store.bin` replayed on open. Both are tested for identical visible results,
 including across a reopen in a separate process.
 
-Replay recomputes every stored case and pin address and refuses content that
-does not hash to the id it is filed under, and a scorecard naming an
-unregistered pin is refused on save. Re-registering, re-approving, re-demoting
-and re-saving an equal scorecard each append nothing, so a gate re-scoring on
-every run does not grow the log.
+`RunStore` keeps a recorded run under its address. `FileStore` writes a `RUN`
+record for it, and `hertz score --save` records the run before it saves the
+scorecard.
+
+Replay recomputes every stored case, pin and run address and refuses content
+that does not hash to the id it is filed under, and a scorecard naming an
+unregistered pin is refused on save. Re-registering, re-approving, re-demoting,
+re-recording a run and re-saving an equal scorecard each append nothing, so a
+gate re-scoring on every run does not grow the log.
 
 Reads and appends take an exclusive advisory lock, released when the operation
 finishes and by the operating system if the process dies. The format is version
 3 (`HERTZ-FILE-3`); versions 2 and 1 are rejected with an explanation rather
 than reinterpreted, since neither recorded the constraints a pin now addresses.
+The `RUN` record was added to version 3 later. A `hertz` built before it
+refuses a store that holds one with `unknown record type`.
 
 ## Examples
 
