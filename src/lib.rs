@@ -53,16 +53,32 @@
 //! [`Pin::required_tools`] disagree with what was registered, and a pin is a
 //! reviewed artifact whose text must read back exactly.
 //!
+//! # What is approved
+//!
+//! A [`Pin`] is the standard a case is held to: the tool, trajectory and
+//! latency requirements beside the case's own wording and required facts.
+//! Approval names a pin, not a case, so approving covers every check
+//! [`score_run`] applies rather than only the two that came from the case.
+//! [`PinPromotion`] holds at most one approved pin per case, and
+//! [`PinPromotion::prod_suite`] is what turns that into input for
+//! [`score_run`]. A scoreable unit comes only from the store, through
+//! [`PinStore::load_pinned`] or that suite, so a pin is never joined to a case
+//! it does not name.
+//!
 //! # Check outcomes
 //!
-//! A deterministic check is evaluated when, and only when, its [`PinnedCase`]
-//! states a requirement for it: a non-empty required-fact list, a non-empty
-//! required-tool list, a non-empty required trajectory, or a latency ceiling
-//! that is `Some`. Without a requirement there is nothing to compare the run
-//! against, and the check reports [`CheckOutcome::NotEvaluated`] rather than
-//! passing on an empty requirement. [`CheckResult::passed`] is true only for
-//! [`CheckOutcome::Passed`], and [`compare_scorecards`] counts only those, so
-//! an unrecorded constraint never reads as a satisfied one.
+//! A deterministic check is evaluated when, and only when, the pin states a
+//! requirement for it, which is [`PinnedCase::evaluates`]: a non-empty
+//! required-fact list, a non-empty required-tool list, a non-empty required
+//! trajectory, or a latency ceiling that is `Some`. Without a requirement
+//! there is nothing to compare the run against, and the check reports
+//! [`CheckOutcome::NotEvaluated`] rather than passing on an empty requirement.
+//! [`CheckResult::passed`] is true only for [`CheckOutcome::Passed`], and
+//! [`compare_scorecards`] counts only those, so an unrecorded constraint never
+//! reads as a satisfied one. That one definition also governs stored
+//! scorecards: a restored outcome that disagrees with its pin about whether a
+//! check was evaluated is refused rather than believed, which is what lets a
+//! comparison trust a [`PinId`] alone.
 //!
 //! # Comparability
 //!
@@ -1109,7 +1125,7 @@ mod tests {
     ///
     /// Without this a consumer re-registers a byte-identical case to recover
     /// its id. The digest order is also what makes a gate's case order
-    /// deterministic, which `prod()` cannot give because it is a `HashSet`.
+    /// deterministic, which is why the approved suite is ordered the same way.
     #[test]
     fn registered_cases_are_listable_in_a_stable_order() {
         let path = temp_store("enumerate");
