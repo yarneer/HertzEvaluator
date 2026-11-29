@@ -18,6 +18,41 @@
 //! encoding and hash are frozen for version 1; any future change must use a new
 //! `CaseId` version.
 //!
+//! # Pin identity encoding
+//!
+//! [`PinId`] version 1 is SHA-256 over this canonical byte sequence:
+//!
+//! 1. the ASCII bytes `hertz-evaluator.pin.v1`, followed by one zero byte;
+//! 2. the 32-byte digest of the [`CaseId`] the pin scores;
+//! 3. the required tools as an unsigned 64-bit big-endian count, followed by
+//!    each tool name as an unsigned 64-bit big-endian byte length and its UTF-8
+//!    bytes;
+//! 4. the required trajectory steps, encoded exactly as the tools are; and
+//! 5. the latency ceiling as one byte, `0` for none, or `1` followed by the
+//!    whole seconds as an unsigned 64-bit big-endian integer and the sub-second
+//!    nanoseconds as an unsigned 32-bit big-endian integer.
+//!
+//! Strings are encoded exactly as supplied and order is significant, as for
+//! [`CaseId`]. An empty list and a `None` ceiling are the only encodings of "no
+//! requirement". The display form is `pin-v1-sha256:` followed by the lowercase
+//! hexadecimal digest, and `FromStr` is the only public way to build a `PinId`,
+//! so a `case-v1-sha256:` text fails as a [`ParseIdError::WrongPrefix`] instead
+//! of naming a pin that cannot exist. Because the case digest is inside the
+//! hash, a pin id addresses the case wording and required facts as well, so
+//! approving a pin approves every check [`score_run`] applies. This encoding
+//! and hash are frozen for version 1; any future change must use a new `PinId`
+//! version.
+//!
+//! Encoding the lists exactly as supplied has one deliberate consequence.
+//! Required tools are an all-of requirement, so two pins whose tool lists are
+//! permutations of one another judge a run identically, yet they have different
+//! ids and their scorecards are therefore
+//! [`Incomparability::StatedRequirementsDiffer`]. That is a false incomparable,
+//! in the direction that refuses a delta rather than inventing one. The
+//! alternative, sorting the lists before hashing, would make
+//! [`Pin::required_tools`] disagree with what was registered, and a pin is a
+//! reviewed artifact whose text must read back exactly.
+//!
 //! # Check outcomes
 //!
 //! A deterministic check is evaluated when, and only when, its [`PinnedCase`]
@@ -43,7 +78,9 @@
 
 mod case;
 mod compare;
+mod encoding;
 mod file_store;
+mod pin;
 mod promotion;
 mod score {
     include!("score.rs");
@@ -66,7 +103,9 @@ mod store;
 
 pub use case::{Case, CaseId};
 pub use compare::{compare_scorecards, ComparisonOutcome, ComparisonReport, Incomparability};
+pub use encoding::ParseIdError;
 pub use file_store::FileStore;
+pub use pin::{Pin, PinId};
 pub use promotion::CasePromotion;
 pub use score::{
     score_run, CaseScore, CheckKind, CheckOutcome, CheckResult, PinError, PinnedCase, RecordedRun,
@@ -78,8 +117,8 @@ pub use store::{CaseStore, InMemoryStore, ScorecardStore, StoreError};
 mod tests {
     use super::{
         compare_scorecards, score_run, Case, CaseId, CasePromotion, CaseStore, CheckKind,
-        CheckOutcome, ComparisonOutcome, FileStore, InMemoryStore, Incomparability, PinnedCase,
-        RecordedRun, Scorecard, ScorecardStore, StoreError,
+        CheckOutcome, ComparisonOutcome, FileStore, InMemoryStore, Incomparability, ParseIdError,
+        Pin, PinId, PinnedCase, RecordedRun, Scorecard, ScorecardStore, StoreError,
     };
     use std::{
         fs,
@@ -127,6 +166,82 @@ mod tests {
 
         assert_ne!(original, wording_edit);
         assert_ne!(original, check_edit);
+    }
+
+    /// The `pin-v1` digests here were computed from the byte sequence the
+    /// crate root documents, independently of this implementation. Every later
+    /// stored pin, approval and scorecard keys on these bytes.
+    #[test]
+    fn a_pin_addresses_its_case_and_the_requirements_it_states() {
+        let mut store = InMemoryStore::new();
+        let case_id = store.register(case()).unwrap();
+
+        let stated = Pin::new(
+            case_id,
+            ["search", "report"],
+            ["plan", "search", "report"],
+            Some(Duration::from_millis(100)),
+        );
+        let nothing = Pin::new(case_id, NO_REQUIREMENT, NO_REQUIREMENT, None);
+
+        assert_eq!(
+            stated.id().to_string(),
+            "pin-v1-sha256:f1817f042c6164aad57016dc23fbf8118d88fb64c156f1e8a7f80c47e1fb1c66"
+        );
+        assert_eq!(
+            nothing.id().to_string(),
+            "pin-v1-sha256:edf1237a9713aa151a159faea1eee3d0c1761e1a11e536375fc93797aaaafcdb"
+        );
+        assert_eq!(stated.case_id(), case_id);
+        assert_eq!(stated.required_tools(), ["search", "report"]);
+        assert_eq!(stated.required_trajectory(), ["plan", "search", "report"]);
+        assert_eq!(stated.latency_ceiling(), Some(Duration::from_millis(100)));
+    }
+
+    /// A permuted tool list judges a run identically but is a different pin.
+    ///
+    /// Deliberate, and documented in the crate root: the lists are hashed as
+    /// supplied so that the accessors read back what was registered.
+    #[test]
+    fn a_reordered_requirement_list_is_a_different_pin() {
+        let mut store = InMemoryStore::new();
+        let case_id = store.register(case()).unwrap();
+
+        let permuted = Pin::new(
+            case_id,
+            ["report", "search"],
+            ["plan", "search", "report"],
+            Some(Duration::from_millis(100)),
+        );
+
+        assert_eq!(
+            permuted.id().to_string(),
+            "pin-v1-sha256:c3a519d72d612e6a95f7660648406242fe67bc30f57edc06a1dafba234016beb"
+        );
+    }
+
+    #[test]
+    fn a_pin_id_round_trips_its_text_and_a_case_id_text_is_refused() {
+        let mut store = InMemoryStore::new();
+        let case_id = store.register(case()).unwrap();
+        let pin = Pin::new(case_id, ["search"], NO_REQUIREMENT, None);
+
+        assert_eq!(pin.id().to_string().parse(), Ok(pin.id()));
+        assert_eq!(
+            case_id.to_string().parse::<PinId>(),
+            Err(ParseIdError::WrongPrefix {
+                expected: "pin-v1-sha256:"
+            })
+        );
+        assert_eq!(
+            "pin-v1-sha256:abc".parse::<PinId>(),
+            Err(ParseIdError::BadDigest)
+        );
+        assert_eq!(
+            "pin-v1-sha256:F1817F042C6164AAD57016DC23FBF8118D88FB64C156F1E8A7F80C47E1FB1C66"
+                .parse::<PinId>(),
+            Err(ParseIdError::BadDigest)
+        );
     }
 
     #[test]
