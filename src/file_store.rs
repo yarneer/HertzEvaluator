@@ -1,5 +1,5 @@
 use crate::{
-    encoding::{put_string, put_strings, put_u64},
+    encoding::{parse_duration, put_duration, put_string, put_strings, put_u64},
     promotion::require_a_stated_requirement,
     store::sorted,
     Approval, Case, CaseId, CaseStore, CheckOutcome, Pin, PinId, PinPromotion, PinStore,
@@ -21,7 +21,6 @@ const APPROVE: u8 = 2;
 const DEMOTE: u8 = 3;
 const SCORECARD: u8 = 4;
 const PIN: u8 = 5;
-const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
 /// A durable case, pin, promotion, and scorecard store backed by one
 /// append-only file.
@@ -318,14 +317,7 @@ impl PinStore for FileStore {
         record.extend_from_slice(&pin.case_id().digest());
         put_strings(&mut record, pin.required_tools());
         put_strings(&mut record, pin.required_trajectory());
-        match pin.latency_ceiling() {
-            None => record.push(0),
-            Some(ceiling) => {
-                record.push(1);
-                put_u64(&mut record, ceiling.as_secs());
-                record.extend_from_slice(&ceiling.subsec_nanos().to_be_bytes());
-            }
-        }
+        put_duration(&mut record, pin.latency_ceiling());
         self.append(&record)?;
         self.pins.insert(id, pin);
         Ok(id)
@@ -525,9 +517,6 @@ impl<'a> Reader<'a> {
         Ok(values)
     }
 
-    /// Reads an optional latency ceiling, rejecting a nanosecond field that
-    /// would carry into the seconds field and so could not have been written by
-    /// a [`Duration`].
     fn ceiling(&mut self) -> Result<Option<Duration>, StoreError> {
         match self.byte()? {
             0 => Ok(None),
@@ -538,10 +527,9 @@ impl<'a> Reader<'a> {
                         .try_into()
                         .map_err(|_| invalid("invalid latency ceiling"))?,
                 );
-                if nanoseconds >= NANOS_PER_SECOND {
-                    return Err(invalid("latency ceiling nanoseconds out of range"));
-                }
-                Ok(Some(Duration::new(seconds, nanoseconds)))
+                parse_duration(seconds, nanoseconds)
+                    .map(Some)
+                    .ok_or_else(|| invalid("latency ceiling nanoseconds out of range"))
             }
             _ => Err(invalid("unknown latency ceiling tag")),
         }

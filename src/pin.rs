@@ -1,5 +1,5 @@
 use crate::{
-    encoding::{parse_digest, put_strings, put_u64, write_digest, ParseIdError},
+    encoding::{parse_digest, put_duration, put_strings, write_digest, ParseIdError},
     Case, CaseId, CheckKind,
 };
 use sha2::{Digest, Sha256};
@@ -122,14 +122,7 @@ impl PinId {
         encoded.extend_from_slice(&case.digest());
         put_strings(&mut encoded, required_tools);
         put_strings(&mut encoded, required_trajectory);
-        match latency_ceiling {
-            None => encoded.push(0),
-            Some(ceiling) => {
-                encoded.push(1);
-                put_u64(&mut encoded, ceiling.as_secs());
-                encoded.extend_from_slice(&ceiling.subsec_nanos().to_be_bytes());
-            }
-        }
+        put_duration(&mut encoded, latency_ceiling);
         Self(Sha256::digest(encoded).into())
     }
 }

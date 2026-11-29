@@ -1,4 +1,4 @@
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, time::Duration};
 
 pub(crate) fn put_u64(encoded: &mut Vec<u8>, value: u64) {
     encoded.extend_from_slice(&value.to_be_bytes());
@@ -16,6 +16,30 @@ pub(crate) fn put_strings(encoded: &mut Vec<u8>, values: &[String]) {
     for value in values {
         put_string(encoded, value);
     }
+}
+
+pub(crate) fn put_duration(encoded: &mut Vec<u8>, value: Option<Duration>) {
+    match value {
+        None => encoded.push(0),
+        Some(duration) => {
+            encoded.push(1);
+            put_u64(encoded, duration.as_secs());
+            encoded.extend_from_slice(&duration.subsec_nanos().to_be_bytes());
+        }
+    }
+}
+
+const NANOS_PER_SECOND: u32 = 1_000_000_000;
+
+/// No `Duration` has a nanosecond field of [`NANOS_PER_SECOND`] or more, so
+/// bytes that hold one did not come from [`put_duration`]. `Duration::new`
+/// would carry the field into the seconds and return a duration that differs
+/// from the stored bytes.
+pub(crate) fn parse_duration(seconds: u64, nanoseconds: u32) -> Option<Duration> {
+    if nanoseconds >= NANOS_PER_SECOND {
+        return None;
+    }
+    Some(Duration::new(seconds, nanoseconds))
 }
 
 pub(crate) fn write_digest(
