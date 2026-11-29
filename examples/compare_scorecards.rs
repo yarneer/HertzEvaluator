@@ -1,9 +1,11 @@
+mod common;
+
+use common::read_fixture;
 use hertz_evaluator::{
     compare_scorecards, score_run, Case, CaseStore, ComparisonOutcome, InMemoryStore, Pin,
-    PinStore, RecordedRun, Scorecard,
+    PinStore, Scorecard,
 };
 use std::{
-    fs,
     hint::black_box,
     process::ExitCode,
     time::{Duration, Instant},
@@ -106,34 +108,4 @@ fn score_fixture(name: &str) -> Result<Scorecard, String> {
         &read_fixture(name)?,
         std::slice::from_ref(&pinned),
     ))
-}
-
-fn read_fixture(name: &str) -> Result<RecordedRun, String> {
-    let path = format!("{}/examples/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    let content = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let mut lines = content.lines();
-    let output = value(lines.next(), "output")?;
-    let tools = list(value(lines.next(), "tools")?);
-    let trajectory = list(value(lines.next(), "trajectory")?);
-    let elapsed_ms = value(lines.next(), "elapsed_ms")?
-        .parse()
-        .map_err(|error| format!("invalid elapsed_ms in {name}: {error}"))?;
-    if lines.next().is_some() {
-        return Err(format!("unexpected extra line in {name}"));
-    }
-    Ok(RecordedRun::new(
-        output,
-        tools,
-        trajectory,
-        Duration::from_millis(elapsed_ms),
-    ))
-}
-
-fn value<'a>(line: Option<&'a str>, key: &str) -> Result<&'a str, String> {
-    line.and_then(|line| line.strip_prefix(&format!("{key}=")))
-        .ok_or_else(|| format!("missing {key}"))
-}
-
-fn list(value: &str) -> impl Iterator<Item = &str> {
-    value.split(',').filter(|item| !item.is_empty())
 }
