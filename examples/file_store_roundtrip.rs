@@ -1,6 +1,6 @@
 use hertz_evaluator::{
-    compare_scorecards, score_run, Case, CasePromotion, CaseStore, FileStore, InMemoryStore,
-    PinnedCase, RecordedRun, ScorecardStore,
+    compare_scorecards, score_run, Case, CasePromotion, CaseStore, FileStore, InMemoryStore, Pin,
+    PinStore, RecordedRun, ScorecardStore,
 };
 use std::{
     fs,
@@ -95,7 +95,6 @@ fn run_child(mode: &str, path: &Path) -> Result<String, String> {
 
 fn write_store(path: &Path, count: usize, record: bool) -> Result<(), String> {
     let mut store = FileStore::open(path).map_err(|error| error.to_string())?;
-    let first = benchmark_case(0);
     let mut first_id = None;
     for index in 0..count {
         let case = benchmark_case(index);
@@ -108,7 +107,7 @@ fn write_store(path: &Path, count: usize, record: bool) -> Result<(), String> {
         }
     }
     let id = first_id.ok_or_else(|| "no cases were written".to_string())?;
-    let scorecard = score(&first, id)?;
+    let scorecard = score(&mut store, id)?;
     store
         .save_scorecard("candidate", &scorecard)
         .map_err(|error| error.to_string())?;
@@ -148,15 +147,21 @@ fn read_store(path: &Path, count: usize, print_summary: bool) -> Result<(), Stri
     Ok(())
 }
 
-fn score(case: &Case, id: hertz_evaluator::CaseId) -> Result<hertz_evaluator::Scorecard, String> {
-    let pinned = PinnedCase::new(
-        id,
-        case.clone(),
-        ["search", "report"],
-        ["plan", "search", "report"],
-        Some(Duration::from_millis(100)),
-    )
-    .map_err(|error| error.to_string())?;
+fn score(
+    store: &mut FileStore,
+    id: hertz_evaluator::CaseId,
+) -> Result<hertz_evaluator::Scorecard, String> {
+    let pin_id = store
+        .register_pin(Pin::new(
+            id,
+            ["search", "report"],
+            ["plan", "search", "report"],
+            Some(Duration::from_millis(100)),
+        ))
+        .map_err(|error| error.to_string())?;
+    let pinned = store
+        .load_pinned(&pin_id)
+        .map_err(|error| error.to_string())?;
     Ok(score_run(
         &RecordedRun::new(
             "Recorded run number 0 completed.",

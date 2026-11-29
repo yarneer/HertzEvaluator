@@ -50,7 +50,11 @@ fn encode_string(encoded: &mut Vec<u8>, value: &str) {
 }
 
 /// A version-1, SHA-256 content address for a [`Case`].
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+///
+/// The ordering is over the digest bytes, which is the order
+/// [`CaseStore::registered`](crate::CaseStore::registered) lists ids in and the
+/// order an approved suite is scored in.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CaseId([u8; 32]);
 
 impl CaseId {

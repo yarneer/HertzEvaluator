@@ -1,6 +1,6 @@
 use hertz_evaluator::{
-    score_run, Case, CasePromotion, CaseStore, CheckKind, CheckOutcome, InMemoryStore, PinnedCase,
-    RecordedRun, Scorecard,
+    score_run, Case, CasePromotion, CaseStore, CheckKind, CheckOutcome, InMemoryStore, Pin,
+    PinStore, PinnedCase, RecordedRun, Scorecard,
 };
 use std::{fs, process::ExitCode, time::Duration, time::Instant};
 
@@ -85,17 +85,18 @@ fn pinned_case() -> Result<(InMemoryStore, PinnedCase), String> {
         ["The regression suite passed."],
     );
     let mut store = InMemoryStore::new();
-    let id = store
-        .register(case.clone())
+    let id = store.register(case).map_err(|error| error.to_string())?;
+    let pin_id = store
+        .register_pin(Pin::new(
+            id,
+            ["search", "report"],
+            ["plan", "search", "report"],
+            Some(Duration::from_millis(100)),
+        ))
         .map_err(|error| error.to_string())?;
-    let pinned = PinnedCase::new(
-        id,
-        case,
-        ["search", "report"],
-        ["plan", "search", "report"],
-        Some(Duration::from_millis(100)),
-    )
-    .map_err(|error| error.to_string())?;
+    let pinned = store
+        .load_pinned(&pin_id)
+        .map_err(|error| error.to_string())?;
     Ok((store, pinned))
 }
 

@@ -82,43 +82,26 @@ mod encoding;
 mod file_store;
 mod pin;
 mod promotion;
-mod score {
-    include!("score.rs");
-
-    pub(crate) fn restore_scorecard(
-        stored: Vec<(CaseId, [(CheckKind, CheckOutcome); 4])>,
-    ) -> Scorecard {
-        Scorecard {
-            cases: stored
-                .into_iter()
-                .map(|(case_id, checks)| CaseScore {
-                    case_id,
-                    checks: checks.map(|(kind, outcome)| CheckResult { kind, outcome }),
-                })
-                .collect(),
-        }
-    }
-}
+mod score;
 mod store;
 
 pub use case::{Case, CaseId};
 pub use compare::{compare_scorecards, ComparisonOutcome, ComparisonReport, Incomparability};
 pub use encoding::ParseIdError;
 pub use file_store::FileStore;
-pub use pin::{Pin, PinId};
+pub use pin::{Pin, PinId, PinnedCase};
 pub use promotion::CasePromotion;
 pub use score::{
-    score_run, CaseScore, CheckKind, CheckOutcome, CheckResult, PinError, PinnedCase, RecordedRun,
-    Scorecard,
+    score_run, CaseScore, CheckKind, CheckOutcome, CheckResult, RecordedRun, Scorecard,
 };
-pub use store::{CaseStore, InMemoryStore, ScorecardStore, StoreError};
+pub use store::{CaseStore, InMemoryStore, PinStore, ScorecardStore, StoreError};
 
 #[cfg(test)]
 mod tests {
     use super::{
         compare_scorecards, score_run, Case, CaseId, CasePromotion, CaseStore, CheckKind,
         CheckOutcome, ComparisonOutcome, FileStore, InMemoryStore, Incomparability, ParseIdError,
-        Pin, PinId, PinnedCase, RecordedRun, Scorecard, ScorecardStore, StoreError,
+        Pin, PinId, PinStore, PinnedCase, RecordedRun, Scorecard, ScorecardStore, StoreError,
     };
     use std::{
         fs,
@@ -131,6 +114,27 @@ mod tests {
             "Explain why the snapshot is safe.",
             ["The regression suite passed."],
         )
+    }
+
+    /// Registers a case and a pin for it, then reads back the one scoreable
+    /// unit the store will hand out, which is the only way to obtain one.
+    fn pin_case<S: PinStore>(
+        store: &mut S,
+        case: Case,
+        required_tools: impl IntoIterator<Item = impl Into<String>>,
+        required_trajectory: impl IntoIterator<Item = impl Into<String>>,
+        latency_ceiling: Option<Duration>,
+    ) -> PinnedCase {
+        let case_id = store.register(case).unwrap();
+        let pin_id = store
+            .register_pin(Pin::new(
+                case_id,
+                required_tools,
+                required_trajectory,
+                latency_ceiling,
+            ))
+            .unwrap();
+        store.load_pinned(&pin_id).unwrap()
     }
 
     #[test]
@@ -315,22 +319,27 @@ mod tests {
         assert_eq!(store.load(&id), Ok(registered));
     }
 
-    fn scoring_case() -> (CaseId, Case, PinnedCase) {
-        let mut store = InMemoryStore::new();
-        let case = Case::new(
+    fn deployment_case() -> Case {
+        Case::new(
             "Evaluate a recorded deployment check.",
             ["The regression suite passed."],
-        );
-        let id = store.register(case.clone()).unwrap();
-        let pinned = PinnedCase::new(
-            id,
-            case.clone(),
+        )
+    }
+
+    fn deployment_pin<S: PinStore>(store: &mut S) -> PinnedCase {
+        pin_case(
+            store,
+            deployment_case(),
             ["search", "report"],
             ["plan", "search", "report"],
             Some(Duration::from_millis(100)),
         )
-        .unwrap();
-        (id, case, pinned)
+    }
+
+    fn scoring_case() -> (CaseId, Case, PinnedCase) {
+        let mut store = InMemoryStore::new();
+        let pinned = deployment_pin(&mut store);
+        (pinned.case_id(), deployment_case(), pinned)
     }
 
     fn passing_run() -> RecordedRun {
@@ -464,20 +473,20 @@ mod tests {
 
     const NO_REQUIREMENT: [&str; 0] = [];
 
-    fn mixed_requirement_case() -> (CaseId, Case) {
-        let mut store = InMemoryStore::new();
-        let case = Case::new(
-            "Evaluate a run recorded without tool or latency data.",
-            ["The regression suite passed."],
-        );
-        let id = store.register(case.clone()).unwrap();
-        (id, case)
+    fn mixed_requirement_case() -> (InMemoryStore, Case) {
+        (
+            InMemoryStore::new(),
+            Case::new(
+                "Evaluate a run recorded without tool or latency data.",
+                ["The regression suite passed."],
+            ),
+        )
     }
 
     #[test]
     fn a_stated_requirement_a_missed_one_and_an_absent_one_read_differently() {
-        let (id, case) = mixed_requirement_case();
-        let pinned = PinnedCase::new(id, case, ["search"], NO_REQUIREMENT, None).unwrap();
+        let (mut store, case) = mixed_requirement_case();
+        let pinned = pin_case(&mut store, case, ["search"], NO_REQUIREMENT, None);
         let run = RecordedRun::new(
             "The regression suite passed.",
             ["report"],
@@ -513,8 +522,7 @@ mod tests {
             "Evaluate a run with no recorded constraint.",
             NO_REQUIREMENT,
         );
-        let id = store.register(case.clone()).unwrap();
-        let pinned = PinnedCase::new(id, case, NO_REQUIREMENT, NO_REQUIREMENT, None).unwrap();
+        let pinned = pin_case(&mut store, case, NO_REQUIREMENT, NO_REQUIREMENT, None);
 
         let scorecard = score_run(&passing_run(), &[pinned]);
 
@@ -530,17 +538,21 @@ mod tests {
 
     #[test]
     fn supplying_a_constraint_the_baseline_lacked_is_not_a_regression() {
-        let (id, case) = mixed_requirement_case();
-        let unconstrained =
-            PinnedCase::new(id, case.clone(), NO_REQUIREMENT, NO_REQUIREMENT, None).unwrap();
-        let constrained = PinnedCase::new(
-            id,
+        let (mut store, case) = mixed_requirement_case();
+        let unconstrained = pin_case(
+            &mut store,
+            case.clone(),
+            NO_REQUIREMENT,
+            NO_REQUIREMENT,
+            None,
+        );
+        let constrained = pin_case(
+            &mut store,
             case,
             NO_REQUIREMENT,
             NO_REQUIREMENT,
             Some(Duration::from_millis(100)),
-        )
-        .unwrap();
+        );
         let run = RecordedRun::new(
             "The regression suite passed.",
             NO_REQUIREMENT,
@@ -570,23 +582,21 @@ mod tests {
 
     #[test]
     fn withdrawing_a_requirement_is_not_a_regression() {
-        let (id, case) = mixed_requirement_case();
-        let stated = PinnedCase::new(
-            id,
+        let (mut store, case) = mixed_requirement_case();
+        let stated = pin_case(
+            &mut store,
             case.clone(),
             ["search", "report"],
             ["plan", "search", "report"],
             Some(Duration::from_millis(100)),
-        )
-        .unwrap();
-        let withdrawn = PinnedCase::new(
-            id,
+        );
+        let withdrawn = pin_case(
+            &mut store,
             case,
             ["search", "report"],
             ["plan", "search", "report"],
             None,
-        )
-        .unwrap();
+        );
         let run = RecordedRun::new(
             "No result was recorded.",
             ["search", "report"],
@@ -628,22 +638,16 @@ mod tests {
             "Evaluate the case the baseline covers.",
             ["The deployment was rolled back."],
         );
-        let covered_id = store.register(covered.clone()).unwrap();
-        let other_id = store.register(other.clone()).unwrap();
         let run = RecordedRun::new(
             "The regression suite passed.",
             ["search"],
             NO_REQUIREMENT,
             Duration::from_millis(80),
         );
-        let candidate = score_run(
-            &run,
-            &[PinnedCase::new(covered_id, covered, ["search"], NO_REQUIREMENT, None).unwrap()],
-        );
-        let baseline = score_run(
-            &run,
-            &[PinnedCase::new(other_id, other, ["report"], NO_REQUIREMENT, None).unwrap()],
-        );
+        let covered = pin_case(&mut store, covered, ["search"], NO_REQUIREMENT, None);
+        let other = pin_case(&mut store, other, ["report"], NO_REQUIREMENT, None);
+        let candidate = score_run(&run, &[covered]);
+        let baseline = score_run(&run, &[other]);
 
         assert_ne!(
             candidate.cases()[0].case_id(),
@@ -689,14 +693,14 @@ mod tests {
     #[test]
     fn file_store_restores_an_unevaluated_check() {
         let path = temp_store("unevaluated");
-        let (id, case) = mixed_requirement_case();
-        let pinned = PinnedCase::new(id, case.clone(), ["search"], NO_REQUIREMENT, None).unwrap();
-        let scorecard = score_run(&passing_run(), &[pinned]);
-        {
+        let (_, case) = mixed_requirement_case();
+        let scorecard = {
             let mut store = FileStore::open(&path).unwrap();
-            store.register(case).unwrap();
+            let pinned = pin_case(&mut store, case, ["search"], NO_REQUIREMENT, None);
+            let scorecard = score_run(&passing_run(), &[pinned]);
             store.save_scorecard("candidate", &scorecard).unwrap();
-        }
+            scorecard
+        };
 
         let store = FileStore::open(&path).unwrap();
         let loaded = store.load_scorecard("candidate").unwrap();
@@ -713,21 +717,82 @@ mod tests {
     }
 
     #[test]
-    fn a_version_one_store_file_is_rejected_instead_of_reinterpreted() {
-        let path = temp_store("legacy");
-        fs::create_dir_all(&path).unwrap();
-        fs::write(path.join("store.bin"), b"HERTZ-FILE-1\n").unwrap();
+    fn an_older_store_file_is_rejected_instead_of_reinterpreted() {
+        for (version, header) in [(1, b"HERTZ-FILE-1\n"), (2, b"HERTZ-FILE-2\n")] {
+            let path = temp_store(&format!("legacy-{version}"));
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("store.bin"), header).unwrap();
 
-        let opened = FileStore::open(&path);
-
-        match opened {
-            Err(StoreError::UnsupportedFormat(message)) => {
-                assert!(message.contains("version 1"), "{message}");
+            match FileStore::open(&path) {
+                Err(StoreError::UnsupportedFormat(message)) => {
+                    assert!(message.contains(&format!("version {version}")), "{message}");
+                }
+                other => panic!("expected an unsupported-format error, got {other:?}"),
             }
-            other => panic!("expected an unsupported-format error, got {other:?}"),
+
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    /// An edited requirement in the log is refused, not believed.
+    ///
+    /// A stored pin carries its own address, so replay recomputes that address
+    /// from the content beside it. Without this a hand-edited store could hold
+    /// a pin whose id names one standard and whose bytes state another, and
+    /// every scorecard that named the pin would be read against the wrong one.
+    #[test]
+    fn an_edited_requirement_breaks_its_stored_pin_address() {
+        let path = temp_store("tampered-pin");
+        {
+            let mut store = FileStore::open(&path).unwrap();
+            pin_case(&mut store, case(), ["search"], NO_REQUIREMENT, None);
+        }
+
+        let file = path.join("store.bin");
+        let mut bytes = fs::read(&file).unwrap();
+        let at = bytes
+            .windows(6)
+            .position(|window| window == b"search")
+            .expect("the stored pin did not contain its tool name");
+        bytes[at..at + 6].copy_from_slice(b"attack");
+        fs::write(&file, &bytes).unwrap();
+
+        match FileStore::open(&path) {
+            Err(StoreError::InvalidData(message)) => {
+                assert!(message.contains("pin id"), "{message}");
+            }
+            other => panic!("expected invalid stored data, got {other:?}"),
         }
 
         fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A saved scorecard must be explainable from the store it sits in.
+    #[test]
+    fn a_scorecard_naming_an_unregistered_pin_is_refused() {
+        let mut elsewhere = InMemoryStore::new();
+        let pinned = pin_case(&mut elsewhere, case(), ["search"], NO_REQUIREMENT, None);
+        let scorecard = score_run(&passing_run(), &[pinned]);
+        let pin_id = scorecard.cases()[0].pin_id();
+
+        let mut empty = InMemoryStore::new();
+
+        assert_eq!(
+            empty.save_scorecard("candidate", &scorecard),
+            Err(StoreError::PinNotFound(pin_id))
+        );
+    }
+
+    /// A pin whose case the store does not hold would be unscoreable.
+    #[test]
+    fn a_pin_on_an_unregistered_case_is_refused() {
+        let mut store = InMemoryStore::new();
+        let unregistered = CaseId::from_digest([0; 32]);
+
+        assert_eq!(
+            store.register_pin(Pin::new(unregistered, ["search"], NO_REQUIREMENT, None)),
+            Err(StoreError::NotFound(unregistered))
+        );
     }
 
     #[test]
@@ -744,41 +809,40 @@ mod tests {
         assert_eq!(store.load(&id), Ok(case));
     }
 
-    /// A repeated check kind must not be mistaken for a different kind.
+    /// A stored outcome that contradicts its pin is refused, not believed.
     ///
-    /// The verdict surface is a bitmask keyed by [`CheckKind`] so that it does
-    /// not depend on array position. Accumulating those bits by addition would
-    /// undo that: two `RequiredFacts` verdicts carry into the `RequiredTools`
-    /// bit, giving the same mask as one `RequiredTools` verdict, and the two
-    /// scorecards would compare as though they had judged the same things.
+    /// Comparison now trusts the [`PinId`] alone to say what a scorecard
+    /// judged, which holds only because this is the one way a stored scorecard
+    /// can come back. The byte edited here is the one that would make a pin
+    /// stating no trajectory report a trajectory verdict.
     #[test]
-    fn a_repeated_check_kind_does_not_alias_another_kind() {
-        let id = CaseId::from_digest([7; 32]);
-        let twice_the_same_kind = super::score::restore_scorecard(vec![(
-            id,
-            [
-                (CheckKind::RequiredFacts, CheckOutcome::Passed),
-                (CheckKind::RequiredFacts, CheckOutcome::Passed),
-                (CheckKind::Trajectory, CheckOutcome::NotEvaluated),
-                (CheckKind::Latency, CheckOutcome::NotEvaluated),
-            ],
-        )]);
-        let the_neighbouring_kind = super::score::restore_scorecard(vec![(
-            id,
-            [
-                (CheckKind::RequiredTools, CheckOutcome::Passed),
-                (CheckKind::RequiredFacts, CheckOutcome::NotEvaluated),
-                (CheckKind::Trajectory, CheckOutcome::NotEvaluated),
-                (CheckKind::Latency, CheckOutcome::NotEvaluated),
-            ],
-        )]);
+    fn a_stored_outcome_that_contradicts_its_pin_is_refused() {
+        let path = temp_store("contradicted-outcome");
+        {
+            let mut store = FileStore::open(&path).unwrap();
+            let pinned = pin_case(&mut store, case(), ["search"], NO_REQUIREMENT, None);
+            let scorecard = score_run(&passing_run(), &[pinned]);
+            assert_eq!(
+                scorecard.cases()[0].checks()[2].outcome(),
+                CheckOutcome::NotEvaluated
+            );
+            store.save_scorecard("candidate", &scorecard).unwrap();
+        }
 
-        let report = compare_scorecards(&twice_the_same_kind, Some(&the_neighbouring_kind));
+        let file = path.join("store.bin");
+        let mut bytes = fs::read(&file).unwrap();
+        let trajectory = bytes.len() - 2;
+        bytes[trajectory] = 1;
+        fs::write(&file, &bytes).unwrap();
 
-        assert_eq!(
-            report.outcome(),
-            ComparisonOutcome::Incomparable(Incomparability::StatedRequirementsDiffer)
-        );
+        match FileStore::open(&path) {
+            Err(StoreError::InvalidData(message)) => {
+                assert!(message.contains("Trajectory"), "{message}");
+            }
+            other => panic!("expected invalid stored data, got {other:?}"),
+        }
+
+        fs::remove_dir_all(path).unwrap();
     }
 
     /// Re-saving the same scorecard must not grow the log.
@@ -790,7 +854,8 @@ mod tests {
     #[test]
     fn re_saving_one_scorecard_appends_nothing() {
         let path = temp_store("idempotent-scorecard");
-        let (_, _, pinned) = scoring_case();
+        let mut store = FileStore::open(&path).unwrap();
+        let pinned = deployment_pin(&mut store);
         let passing = score_run(&passing_run(), std::slice::from_ref(&pinned));
         let failing = score_run(
             &RecordedRun::new(
@@ -802,7 +867,6 @@ mod tests {
             std::slice::from_ref(&pinned),
         );
 
-        let mut store = FileStore::open(&path).unwrap();
         store.save_scorecard("baseline", &passing).unwrap();
         let after_first = fs::metadata(path.join("store.bin")).unwrap().len();
         store.save_scorecard("baseline", &passing).unwrap();
@@ -875,6 +939,55 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
+    /// Registered pins are listable too, in the same unmoving order.
+    ///
+    /// A reviewer deciding what to approve has to see what the store holds,
+    /// and a pin id is not recoverable from a case id.
+    #[test]
+    fn registered_pins_are_listable_in_a_stable_order() {
+        let path = temp_store("enumerate-pins");
+        let tools = [["search"], ["report"], ["deploy"]];
+
+        let (ids, listed) = {
+            let mut store = FileStore::open(&path).unwrap();
+            assert!(store.pins().is_empty(), "a fresh store listed pins");
+            let case_id = store.register(case()).unwrap();
+            let ids: Vec<PinId> = tools
+                .iter()
+                .map(|tools| {
+                    store
+                        .register_pin(Pin::new(case_id, *tools, NO_REQUIREMENT, None))
+                        .unwrap()
+                })
+                .collect();
+            let listed = store.pins();
+            assert_eq!(listed, store.pins());
+            (ids, listed)
+        };
+
+        let mut expected = ids.clone();
+        expected.sort_unstable_by_key(|id| id.digest());
+        assert_eq!(listed, expected);
+
+        let reopened = FileStore::open(&path).unwrap();
+        assert_eq!(reopened.pins(), expected);
+        for id in reopened.pins() {
+            assert!(reopened.load_pinned(&id).is_ok());
+        }
+
+        let mut memory = InMemoryStore::new();
+        let case_id = memory.register(case()).unwrap();
+        for tools in tools {
+            memory
+                .register_pin(Pin::new(case_id, tools, NO_REQUIREMENT, None))
+                .unwrap();
+        }
+        assert_eq!(memory.pins(), expected);
+
+        drop(reopened);
+        fs::remove_dir_all(path).unwrap();
+    }
+
     fn temp_store(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "hertz-evaluator-{name}-{}-{}",
@@ -888,7 +1001,7 @@ mod tests {
 
     fn exercise_store<S>(store: &mut S) -> (CaseId, CaseId, Scorecard)
     where
-        S: CaseStore + CasePromotion + ScorecardStore,
+        S: PinStore + CasePromotion + ScorecardStore,
     {
         let original = case();
         let original_id = store.register(original.clone()).unwrap();
@@ -898,14 +1011,13 @@ mod tests {
             ["The regression suite passed."],
         );
         let modified_id = store.register(modified).unwrap();
-        let pinned = PinnedCase::new(
-            original_id,
+        let pinned = pin_case(
+            store,
             original,
             ["search", "report"],
             ["plan", "search", "report"],
             Some(Duration::from_millis(100)),
-        )
-        .unwrap();
+        );
         let scorecard = score_run(&passing_run(), &[pinned]);
         store.save_scorecard("candidate", &scorecard).unwrap();
         (original_id, modified_id, scorecard)

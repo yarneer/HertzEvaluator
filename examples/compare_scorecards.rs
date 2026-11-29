@@ -1,6 +1,6 @@
 use hertz_evaluator::{
-    compare_scorecards, score_run, Case, CaseStore, ComparisonOutcome, InMemoryStore, PinnedCase,
-    RecordedRun, Scorecard,
+    compare_scorecards, score_run, Case, CaseStore, ComparisonOutcome, InMemoryStore, Pin,
+    PinStore, RecordedRun, Scorecard,
 };
 use std::{
     fs,
@@ -89,17 +89,19 @@ fn score_fixture(name: &str) -> Result<Scorecard, String> {
         "Evaluate a recorded deployment check.",
         ["The regression suite passed."],
     );
-    let id = InMemoryStore::new()
-        .register(case.clone())
+    let mut store = InMemoryStore::new();
+    let id = store.register(case).map_err(|error| error.to_string())?;
+    let pin_id = store
+        .register_pin(Pin::new(
+            id,
+            ["search", "report"],
+            ["plan", "search", "report"],
+            Some(Duration::from_millis(100)),
+        ))
         .map_err(|error| error.to_string())?;
-    let pinned = PinnedCase::new(
-        id,
-        case,
-        ["search", "report"],
-        ["plan", "search", "report"],
-        Some(Duration::from_millis(100)),
-    )
-    .map_err(|error| error.to_string())?;
+    let pinned = store
+        .load_pinned(&pin_id)
+        .map_err(|error| error.to_string())?;
     Ok(score_run(
         &read_fixture(name)?,
         std::slice::from_ref(&pinned),
