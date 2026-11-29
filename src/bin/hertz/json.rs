@@ -1,14 +1,15 @@
 //! A hand-rolled writer for one `hertz-report-v1` object.
 //!
-//! Hand-rolled because `serde` and `serde_json` would take this crate's
-//! dependency tree from one crate to a dozen, and its independence from the
-//! thing it judges is the reason it exists. The crate already hand-rolls two
-//! harder encodings, the `case-v1`/`pin-v1` hash input and the store's
-//! append-only record format, and writing JSON is the easiest of the three.
+//! Hand-rolled because the crate's one dependency is `sha2`, and keeping it
+//! that way is part of being independent of the thing it judges. The crate
+//! already hand-rolls two harder encodings, the `case-v1`/`pin-v1` hash input
+//! and the store's append-only record format, and writing JSON is the easiest
+//! of the three.
 //!
 //! Note the asymmetry with input, which is why a recorded run arrives as
-//! `hertz-run-v1` lines rather than as JSON: writing JSON is this file, and
-//! parsing it safely is an order of magnitude more code.
+//! `hertz-run-v1` lines rather than as JSON. Writing one object shape is this
+//! file; accepting arbitrary JSON safely means a real parser, which is the
+//! work this file does not have to do.
 
 use std::io::{self, Write};
 

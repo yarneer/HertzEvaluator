@@ -82,9 +82,10 @@ impl Outcome {
             Self::Scored { scorecard, .. } => scored_status(scorecard),
             Self::Compared {
                 report,
+                candidate,
                 allow_first_run,
                 ..
-            } => compared_status(report, *allow_first_run),
+            } => compared_status(report, candidate, *allow_first_run),
         }
     }
 
@@ -264,13 +265,21 @@ impl Outcome {
                 ),
                 Status::Incomparable => {
                     let baseline = baseline.as_ref().expect("incomparable implies a baseline");
+                    // The repair is a deliberate re-baseline either way, but the
+                    // cause is not, so naming the wrong one sends a reader
+                    // looking for an edited requirement when a case entered or
+                    // left the suite.
+                    let cases_differ = matches!(
+                        report.outcome(),
+                        ComparisonOutcome::Incomparable(Incomparability::CaseSetDiffers)
+                    );
                     writeln!(
                         err,
                         "incomparable: {}",
-                        match report.outcome() {
-                            ComparisonOutcome::Incomparable(Incomparability::CaseSetDiffers) =>
-                                "the two scorecards do not cover the same cases",
-                            _ => "the same cases were scored against a different pin",
+                        if cases_differ {
+                            "the two scorecards do not cover the same cases"
+                        } else {
+                            "the same cases were scored against a different pin"
                         }
                     )?;
                     for (label, pins) in [
@@ -284,8 +293,13 @@ impl Outcome {
                     }
                     writeln!(
                         err,
-                        "  two pins over one wording mean a requirement was edited. Re-baseline \
-                         deliberately: hertz score --run baseline.run --save baseline"
+                        "  {}. Re-baseline deliberately: \
+                         hertz score --run baseline.run --save baseline",
+                        if cases_differ {
+                            "a case entered or left the suite"
+                        } else {
+                            "two pins over one wording mean a requirement was edited"
+                        }
                     )
                 }
                 Status::FirstRun => writeln!(
@@ -329,15 +343,24 @@ fn scored_status(scorecard: &Scorecard) -> Status {
 /// The candidate's own verdict comes next, ahead of the remaining outcomes. A
 /// candidate that fails exactly what the baseline failed is `Unchanged`, which
 /// is the truth about the delta and not an open gate, so a harness that calls
-/// only `compare` would otherwise read exit `0` and ship a failing run. Zero
-/// evaluated checks follows, and cannot collide with the line above it because
-/// failed checks are a subset of evaluated ones. The outcome always travels in
-/// the JSON, so nothing the library distinguished is lost to the coarsening.
-fn compared_status(report: &ComparisonReport, allow_first_run: bool) -> Status {
+/// only `compare` would otherwise read exit `0` and ship a failing run.
+///
+/// That verdict is [`Scorecard::passed`] and nothing weaker. Asking instead
+/// whether any check failed and any check was evaluated is strictly weaker,
+/// because both are satisfied by a scorecard holding a requirement-less pin
+/// beside a passing one: nothing failed, something was evaluated, and
+/// `passed()` is still false. That scorecard exited `5` from `score` and `0`
+/// from `compare` on the same stored bytes, which is the gate opening on
+/// evidence the same tool had already refused.
+fn compared_status(
+    report: &ComparisonReport,
+    candidate: &Scorecard,
+    allow_first_run: bool,
+) -> Status {
     match report.outcome() {
         ComparisonOutcome::Regressed => Status::Regressed,
         _ if report.candidate_failed_checks() > 0 => Status::CheckFailed,
-        _ if report.candidate_evaluated_checks() == 0 => Status::NoEvidence,
+        _ if !candidate.passed() => Status::NoEvidence,
         ComparisonOutcome::Improved => Status::Improved,
         ComparisonOutcome::Unchanged => Status::Unchanged,
         ComparisonOutcome::Incomparable(_) => Status::Incomparable,
@@ -447,9 +470,11 @@ handed to it, so there is no flag that starts one.
   hertz compare  [--store DIR] --candidate NAME --baseline NAME
                  [--allow-first-run]
 
---store defaults to .hertz. Repeated --fact, --tool, --step and --pin
-accumulate in order. score with no --pin scores every approved pin; a --pin
-names an unapproved one for review, so no gate scores one by accident.
+--store defaults to .hertz. Repeated --fact, --tool and --step accumulate in
+the order given, which is part of what the pin addresses. Repeated --pin is
+scored in digest order however it was given, and a repeat is kept rather than
+dropped. score with no --pin scores every approved pin; a --pin names an
+unapproved one for review, so no gate scores one by accident.
 
 Exit codes. 0 the gate is open, and it covers a run that improved as well as
 one that did not change. 1 regressed. 2 incomparable. 3 no baseline yet, which
@@ -605,8 +630,11 @@ mod tests {
         assert_eq!(report.outcome(), ComparisonOutcome::Unchanged);
         assert_eq!(report.candidate_failed_checks(), 1);
         assert!(!candidate.passed());
-        assert_eq!(compared_status(&report, false), Status::CheckFailed);
-        assert_eq!(compared_status(&report, false).code(), 4);
+        assert_eq!(
+            compared_status(&report, &candidate, false),
+            Status::CheckFailed
+        );
+        assert_eq!(compared_status(&report, &candidate, false).code(), 4);
     }
 
     #[test]
@@ -617,7 +645,10 @@ mod tests {
 
         assert_eq!(report.outcome(), ComparisonOutcome::Unchanged);
         assert_eq!(report.candidate_evaluated_checks(), 0);
-        assert_eq!(compared_status(&report, false), Status::NoEvidence);
+        assert_eq!(
+            compared_status(&report, &candidate, false),
+            Status::NoEvidence
+        );
     }
 
     #[test]
@@ -628,13 +659,19 @@ mod tests {
         let improved = compare_scorecards(&candidate, Some(&baseline));
         assert_eq!(improved.outcome(), ComparisonOutcome::Improved);
         assert_eq!(improved.candidate_failed_checks(), 0);
-        assert_eq!(compared_status(&improved, false), Status::Improved);
-        assert_eq!(compared_status(&improved, false).code(), 0);
+        assert_eq!(
+            compared_status(&improved, &candidate, false),
+            Status::Improved
+        );
+        assert_eq!(compared_status(&improved, &candidate, false).code(), 0);
 
         let unchanged = compare_scorecards(&candidate, Some(&candidate));
         assert_eq!(unchanged.outcome(), ComparisonOutcome::Unchanged);
-        assert_eq!(compared_status(&unchanged, false), Status::Unchanged);
-        assert_eq!(compared_status(&unchanged, false).code(), 0);
+        assert_eq!(
+            compared_status(&unchanged, &candidate, false),
+            Status::Unchanged
+        );
+        assert_eq!(compared_status(&unchanged, &candidate, false).code(), 0);
     }
 
     /// Both scorecards were scored against one pin, so they evaluated the same
@@ -658,8 +695,35 @@ mod tests {
             report.candidate_evaluated_checks(),
             baseline.evaluated_checks()
         );
-        assert_eq!(compared_status(&report, false), Status::Regressed);
-        assert_eq!(compared_status(&report, false).code(), 1);
+        assert_eq!(
+            compared_status(&report, &candidate, false),
+            Status::Regressed
+        );
+        assert_eq!(compared_status(&report, &candidate, false).code(), 1);
+    }
+
+    #[test]
+    fn a_candidate_that_judged_nothing_in_one_case_cannot_open_the_gate() {
+        // One pin states a requirement the run meets, one states none. Nothing
+        // failed and something was evaluated, so the two counts that used to
+        // stand in for the candidate's verdict both read as fine, while
+        // `passed()` reads false. `score` closes the gate on these bytes, so
+        // `compare` must close it on the same bytes: the two commands cannot
+        // disagree about one stored scorecard.
+        let mixed = score_run(
+            &run("The regression suite passed.", &["search"], 5),
+            &[pinned(&["search"], &[], None), nothing_stated()],
+        );
+        let report = compare_scorecards(&mixed, Some(&mixed));
+
+        assert!(!mixed.passed());
+        assert_eq!(report.candidate_failed_checks(), 0);
+        assert!(report.candidate_evaluated_checks() > 0);
+        assert_eq!(report.outcome(), ComparisonOutcome::Unchanged);
+        assert_eq!(scored_status(&mixed), Status::NoEvidence);
+        assert_eq!(compared_status(&report, &mixed, false), Status::NoEvidence);
+        assert_eq!(compared_status(&report, &mixed, false).code(), 5);
+        assert_eq!(compared_status(&report, &mixed, true).code(), 5);
     }
 
     #[test]
@@ -669,8 +733,11 @@ mod tests {
 
         assert_eq!(report.outcome(), ComparisonOutcome::Unchanged);
         assert_eq!(report.candidate_failed_checks(), 1);
-        assert_eq!(compared_status(&report, false), Status::CheckFailed);
-        assert_eq!(compared_status(&report, false).code(), 4);
+        assert_eq!(
+            compared_status(&report, &failed, false),
+            Status::CheckFailed
+        );
+        assert_eq!(compared_status(&report, &failed, false).code(), 4);
     }
 
     #[test]
@@ -678,9 +745,12 @@ mod tests {
         let candidate = score(&["search"], &[], None, &passing());
         let report = compare_scorecards(&candidate, None);
         assert_eq!(report.outcome(), ComparisonOutcome::FirstRun);
-        assert_eq!(compared_status(&report, false).code(), 3);
-        assert_eq!(compared_status(&report, true).code(), 0);
-        assert_eq!(compared_status(&report, true).name(), "FirstRun");
+        assert_eq!(compared_status(&report, &candidate, false).code(), 3);
+        assert_eq!(compared_status(&report, &candidate, true).code(), 0);
+        assert_eq!(
+            compared_status(&report, &candidate, true).name(),
+            "FirstRun"
+        );
     }
 
     #[test]
@@ -688,7 +758,10 @@ mod tests {
         let candidate = score(&["search"], &[], None, &passing());
         let baseline = score(&["search", "search"], &[], None, &passing());
         let report = compare_scorecards(&candidate, Some(&baseline));
-        assert_eq!(compared_status(&report, false), Status::Incomparable);
+        assert_eq!(
+            compared_status(&report, &candidate, false),
+            Status::Incomparable
+        );
         assert_eq!(only_in(&candidate, &baseline).len(), 1);
         assert_eq!(only_in(&baseline, &candidate).len(), 1);
         assert_ne!(

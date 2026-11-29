@@ -15,10 +15,14 @@
 /// exact state travels in the JSON `status` field, which is
 /// [`Status::name`].
 ///
-/// What the mapping must never do is put an open gate on a nonzero code, put a
-/// closed gate on `0`, put a verdict at `64` or above, or give two different
-/// closed verdicts the same code. `the_exit_code_table_is_exactly_this` and the
-/// three tests beside it hold that.
+/// What the mapping must never do is put a closed gate on `0`, put a verdict at
+/// `64` or above, or give two different closed verdicts the same code.
+/// `two_closed_verdicts_never_share_a_code` and
+/// `no_verdict_lands_in_the_tool_failure_range` hold the last two as
+/// predicates over [`Status::ALL`]; the first is held only by the golden table
+/// in `report.rs`, which pins each state's whole report. "Never put an open
+/// gate on a nonzero code" is not in the list because it cannot fail:
+/// `gate_open` is defined as `code() == 0`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Status {
     /// The command did what was asked and reached no verdict about a run:

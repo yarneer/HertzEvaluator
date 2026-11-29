@@ -964,6 +964,46 @@ mod tests {
         }
     }
 
+    /// The log is not a second way into `prod`.
+    ///
+    /// [`PinPromotion::approve`] refuses a pin that states no requirement,
+    /// because such a pin can only ever score as no evidence. Replay has to
+    /// refuse the same record, or a hand-edited log promotes what the API will
+    /// not, and the gate then scores a suite containing it.
+    #[test]
+    fn a_logged_approval_of_a_requirement_less_pin_is_refused_on_replay() {
+        const APPROVE_TAG: u8 = 2;
+        let path = temp_store("forged-approval");
+        let empty = {
+            let mut store = FileStore::open(&path).unwrap();
+            let case = store
+                .register(Case::new("States nothing.", NO_REQUIREMENT))
+                .unwrap();
+            let pin = store
+                .register_pin(Pin::new(case, NO_REQUIREMENT, NO_REQUIREMENT, None))
+                .unwrap();
+            assert_eq!(
+                store.approve(&pin),
+                Err(StoreError::NoRequirementStated(pin))
+            );
+            pin
+        };
+
+        let mut log = fs::read(path.join("store.bin")).unwrap();
+        log.push(APPROVE_TAG);
+        log.extend_from_slice(&empty.digest());
+        fs::write(path.join("store.bin"), log).unwrap();
+
+        match FileStore::open(&path) {
+            Err(StoreError::InvalidData(message)) => {
+                assert!(message.contains("states no requirement"), "{message}");
+            }
+            other => panic!("expected invalid stored data, got {other:?}"),
+        }
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
     /// An edited requirement in the log is refused, not believed.
     ///
     /// A stored pin carries its own address, so replay recomputes that address

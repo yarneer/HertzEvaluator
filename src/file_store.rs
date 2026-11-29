@@ -2,8 +2,8 @@ use crate::{
     encoding::{put_string, put_strings, put_u64},
     promotion::require_a_stated_requirement,
     store::sorted,
-    Approval, Case, CaseId, CaseStore, CheckOutcome, Pin, PinId, PinPromotion, PinStore, Scorecard,
-    ScorecardStore, StoreError,
+    Approval, Case, CaseId, CaseStore, CheckOutcome, Pin, PinId, PinPromotion, PinStore,
+    PinnedCase, Scorecard, ScorecardStore, StoreError,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -122,7 +122,19 @@ impl FileStore {
             scorecards: HashMap::new(),
         };
         while !reader.is_empty() {
-            store.replay(reader.byte()?, &mut reader)?;
+            let tag = reader.byte()?;
+            // A failure here is the stored log being wrong, not the caller
+            // naming something that is missing. Replay reuses `PinNotFound` for
+            // a scorecard record that names an unregistered pin, and a caller
+            // facing that variant is told to check the id it passed. Anything
+            // raised while reading the log is reclassified, so a corrupt store
+            // always reads as a corrupt store.
+            store
+                .replay(tag, &mut reader)
+                .map_err(|error| match error {
+                    StoreError::InvalidData(_) | StoreError::UnsupportedFormat(_) => error,
+                    other => StoreError::InvalidData(other.to_string()),
+                })?;
         }
         Ok(store)
     }
@@ -176,11 +188,26 @@ impl FileStore {
             }
             APPROVE | DEMOTE => {
                 let id = reader.pin_id()?;
-                let Some(pin) = self.pins.get(&id) else {
+                let Some(pin) = self.pins.get(&id).cloned() else {
                     return Err(invalid("promotion references an unknown pin"));
                 };
                 let case = pin.case_id();
                 if tag == APPROVE {
+                    // `approve` refuses a pin that states no requirement, and
+                    // replay has to refuse it too. Every other promotion rule
+                    // here is enforced on the read path as well as the write
+                    // path; leaving this one out made the log a second,
+                    // unguarded entrance to `prod`, through which a pin that
+                    // can only ever score as no evidence became part of a
+                    // suite.
+                    let Some(content) = self.cases.get(&case).cloned() else {
+                        return Err(invalid("promotion references an unknown case"));
+                    };
+                    if require_a_stated_requirement(&PinnedCase::new(pin, content)).is_err() {
+                        return Err(invalid(
+                            "promotion approves a pin that states no requirement",
+                        ));
+                    }
                     self.prod.insert(case, id);
                 } else if self.prod.get(&case) == Some(&id) {
                     self.prod.remove(&case);
@@ -359,10 +386,14 @@ impl ScorecardStore for FileStore {
         // Saving a scorecard that is already stored under this name appends
         // nothing, the same way `register` and `approve` already return early
         // on a repeat. Without this the log grows on every re-score, and a gate
-        // re-scores on every run: the experiment measured 884 bytes per repeat
-        // of a 13-case suite, with no reclaim. A *different* scorecard under the
-        // same name still appends, because replay takes the last record, which
-        // is how an overwrite works.
+        // re-scores on every run, with no reclaim. Measured on this format: a
+        // one-case scorecard under a five-character name appends 58 bytes, 36
+        // of them the case, so a 13-case suite appends 490. The 884 bytes the
+        // earlier comment quoted was measured against format 2, whose record
+        // carried a kind byte per check and a stored case id; this change made
+        // the number wrong. A *different* scorecard under the same name still
+        // appends, because replay takes the last record, which is how an
+        // overwrite works.
         //
         // `InMemoryStore` needs no such guard: inserting an equal value into
         // its map is already a no-op, so the two backends stay in step.

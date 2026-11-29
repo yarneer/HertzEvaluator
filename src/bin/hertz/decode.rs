@@ -14,6 +14,12 @@
 //! join with a newline, so a multi-line transcript needs no escaping. `output=`
 //! and `elapsed_ms=` each appear at least once, and `elapsed_ms=` exactly once.
 //!
+//! Lines are split with [`str::lines`], which strips a trailing carriage
+//! return, so a transcript whose line genuinely ends in `\r` does not survive
+//! this format byte for byte. A required fact spanning that line break would
+//! be compared against the stripped text. Everything else round-trips, and a
+//! run recorded through this format re-scores identically.
+//!
 //! An unknown key is an error, never ignored. A typo'd `tols=` that was
 //! silently dropped would leave the run's tool list empty, and the tool
 //! requirement is stated by the pin rather than by the run, so the check would
