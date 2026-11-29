@@ -1,5 +1,5 @@
 use hertz_evaluator::{
-    score_run, Case, CasePromotion, CaseStore, CheckKind, CheckOutcome, InMemoryStore, Pin,
+    score_run, Case, CaseStore, CheckKind, CheckOutcome, InMemoryStore, Pin, PinPromotion,
     PinStore, PinnedCase, RecordedRun, Scorecard,
 };
 use std::{fs, process::ExitCode, time::Duration, time::Instant};
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
 
 fn demonstrate() -> Result<String, String> {
     let (store, pinned) = pinned_case()?;
-    let prod_before = store.prod().clone();
+    let prod_before = store.prod();
     let mut output = format!("prod before: {}\n", store.prod().len());
 
     for (name, expected_failure) in FIXTURES {
@@ -57,7 +57,7 @@ fn demonstrate() -> Result<String, String> {
         output.push_str(&render(name, &first));
     }
 
-    if store.prod() != &prod_before {
+    if store.prod() != prod_before {
         return Err("scoring changed prod".into());
     }
     output.push_str(&format!("prod after: {}\n", store.prod().len()));

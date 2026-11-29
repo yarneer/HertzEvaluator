@@ -1,5 +1,5 @@
 use hertz_evaluator::{
-    compare_scorecards, score_run, Case, CasePromotion, CaseStore, FileStore, InMemoryStore, Pin,
+    compare_scorecards, score_run, Case, CaseStore, FileStore, InMemoryStore, Pin, PinPromotion,
     PinStore, RecordedRun, ScorecardStore,
 };
 use std::{
@@ -101,7 +101,10 @@ fn write_store(path: &Path, count: usize, record: bool) -> Result<(), String> {
         let id = store
             .register(case.clone())
             .map_err(|error| error.to_string())?;
-        store.approve(&id).map_err(|error| error.to_string())?;
+        let pin = store
+            .register_pin(requirements(id))
+            .map_err(|error| error.to_string())?;
+        store.approve(&pin).map_err(|error| error.to_string())?;
         if index == 0 {
             first_id = Some(id);
         }
@@ -130,8 +133,8 @@ fn read_store(path: &Path, count: usize, print_summary: bool) -> Result<(), Stri
         if store.load(&id).map_err(|error| error.to_string())? != case {
             return Err(format!("file case {index} changed"));
         }
-        if !store.prod().contains(&id) {
-            return Err(format!("file case {index} was not in prod"));
+        if store.approved(&id) != Some(requirements(id).id()) {
+            return Err(format!("file case {index} had no approved pin"));
         }
     }
     let first = benchmark_case(0);
@@ -147,17 +150,21 @@ fn read_store(path: &Path, count: usize, print_summary: bool) -> Result<(), Stri
     Ok(())
 }
 
+fn requirements(id: hertz_evaluator::CaseId) -> Pin {
+    Pin::new(
+        id,
+        ["search", "report"],
+        ["plan", "search", "report"],
+        Some(Duration::from_millis(100)),
+    )
+}
+
 fn score(
     store: &mut FileStore,
     id: hertz_evaluator::CaseId,
 ) -> Result<hertz_evaluator::Scorecard, String> {
     let pin_id = store
-        .register_pin(Pin::new(
-            id,
-            ["search", "report"],
-            ["plan", "search", "report"],
-            Some(Duration::from_millis(100)),
-        ))
+        .register_pin(requirements(id))
         .map_err(|error| error.to_string())?;
     let pinned = store
         .load_pinned(&pin_id)
@@ -174,12 +181,12 @@ fn score(
 }
 
 fn summary(
-    store: &(impl CasePromotion + ScorecardStore),
+    store: &(impl PinPromotion + ScorecardStore),
     id: hertz_evaluator::CaseId,
     scorecard: &hertz_evaluator::Scorecard,
 ) -> Result<String, String> {
-    let mut prod: Vec<_> = store.prod().iter().map(ToString::to_string).collect();
-    prod.sort();
+    // `prod` is already ordered by case digest, so there is nothing to sort.
+    let prod: Vec<_> = store.prod().iter().map(ToString::to_string).collect();
     let persisted = store
         .load_scorecard("candidate")
         .map_err(|error| error.to_string())?;

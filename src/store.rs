@@ -1,6 +1,9 @@
-use crate::{Case, CaseId, CasePromotion, Pin, PinId, PinnedCase, Scorecard};
+use crate::{
+    promotion::require_a_stated_requirement, Approval, Case, CaseId, Pin, PinId, PinPromotion,
+    PinnedCase, Scorecard,
+};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     error::Error,
     fmt,
 };
@@ -21,10 +24,8 @@ pub trait CaseStore {
     ///
     /// The order is the digest order, not insertion order, and it is stable
     /// across calls and across reopens, so a caller gets a deterministic case
-    /// order without sorting. [`CasePromotion::prod`] returns a
-    /// [`HashSet`](std::collections::HashSet) and therefore does not: a caller
-    /// that scores the promoted set must sort it to get a deterministic
-    /// scorecard order.
+    /// order without sorting. [`PinPromotion::prod`] is ordered by case digest
+    /// for the same reason, so neither listing leaves the caller to sort.
     fn registered(&self) -> Vec<CaseId>;
 }
 
@@ -94,6 +95,9 @@ pub enum StoreError {
     NotFound(CaseId),
     /// No pin is registered under this id.
     PinNotFound(PinId),
+    /// This pin states no requirement, so it could only ever score as no
+    /// evidence.
+    NoRequirementStated(PinId),
     /// Different content unexpectedly produced an occupied case id.
     HashCollision(CaseId),
     /// Different content unexpectedly produced an occupied pin id.
@@ -113,6 +117,9 @@ impl fmt::Display for StoreError {
         match self {
             Self::NotFound(id) => write!(formatter, "case not found: {id}"),
             Self::PinNotFound(id) => write!(formatter, "pin not found: {id}"),
+            Self::NoRequirementStated(id) => {
+                write!(formatter, "pin states no requirement: {id}")
+            }
             Self::HashCollision(id) => write!(formatter, "case id collision: {id}"),
             Self::PinHashCollision(id) => write!(formatter, "pin id collision: {id}"),
             Self::ScorecardNotFound(name) => write!(formatter, "scorecard not found: {name}"),
@@ -132,7 +139,8 @@ impl Error for StoreError {}
 pub struct InMemoryStore {
     cases: HashMap<CaseId, Case>,
     pins: HashMap<PinId, Pin>,
-    prod: HashSet<CaseId>,
+    /// At most one approved pin per case. The shape of the type is the rule.
+    prod: BTreeMap<CaseId, PinId>,
     scorecards: HashMap<String, Scorecard>,
 }
 
@@ -193,25 +201,31 @@ impl PinStore for InMemoryStore {
     }
 }
 
-impl CasePromotion for InMemoryStore {
-    fn approve(&mut self, id: &CaseId) -> Result<(), StoreError> {
-        if !self.cases.contains_key(id) {
-            return Err(StoreError::NotFound(*id));
+impl PinPromotion for InMemoryStore {
+    fn approve(&mut self, id: &PinId) -> Result<Approval, StoreError> {
+        let pinned = self.load_pinned(id)?;
+        require_a_stated_requirement(&pinned)?;
+        Ok(match self.prod.insert(pinned.case_id(), *id) {
+            None => Approval::Added,
+            Some(previous) if previous == *id => Approval::Unchanged,
+            Some(previous) => Approval::Superseded(previous),
+        })
+    }
+
+    fn demote(&mut self, id: &PinId) -> Result<(), StoreError> {
+        let case = self.load_pin(id)?.case_id();
+        if self.prod.get(&case) == Some(id) {
+            self.prod.remove(&case);
         }
-        self.prod.insert(*id);
         Ok(())
     }
 
-    fn demote(&mut self, id: &CaseId) -> Result<(), StoreError> {
-        if !self.cases.contains_key(id) {
-            return Err(StoreError::NotFound(*id));
-        }
-        self.prod.remove(id);
-        Ok(())
+    fn approved(&self, case: &CaseId) -> Option<PinId> {
+        self.prod.get(case).copied()
     }
 
-    fn prod(&self) -> &HashSet<CaseId> {
-        &self.prod
+    fn prod(&self) -> Vec<PinId> {
+        self.prod.values().copied().collect()
     }
 }
 

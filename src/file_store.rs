@@ -1,11 +1,12 @@
 use crate::{
     encoding::{put_string, put_strings, put_u64},
+    promotion::require_a_stated_requirement,
     store::sorted,
-    Case, CaseId, CasePromotion, CaseStore, CheckOutcome, Pin, PinId, PinStore, Scorecard,
+    Approval, Case, CaseId, CaseStore, CheckOutcome, Pin, PinId, PinPromotion, PinStore, Scorecard,
     ScorecardStore, StoreError,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     io::Write,
     path::Path,
@@ -34,6 +35,9 @@ const NANOS_PER_SECOND: u32 = 1_000_000_000;
 ///   nanoseconds as a `u32`. Replay recomputes the pin's address from its
 ///   content and refuses a mismatch, and refuses a pin whose case has not been
 ///   replayed, so a stored pin can neither dangle nor lie about its id.
+/// - `APPROVE` and `DEMOTE` hold `pin[32]`. Replay resolves the pin to its
+///   case, so `prod` holds one pin per case and an approval cannot name a case
+///   whose requirements were never recorded.
 /// - `SCORECARD` holds the name, a case count, and then `pin[32]` with one
 ///   [`CheckOutcome`] byte per check in [`crate::CheckKind::ALL`] order: `0`
 ///   not evaluated, `1` passed, `2` failed. The record carries no check
@@ -49,7 +53,7 @@ pub struct FileStore {
     file: File,
     cases: HashMap<CaseId, Case>,
     pins: HashMap<PinId, Pin>,
-    prod: HashSet<CaseId>,
+    prod: BTreeMap<CaseId, PinId>,
     scorecards: HashMap<String, Scorecard>,
 }
 
@@ -92,7 +96,7 @@ impl FileStore {
                 .map_err(io_error)?,
             cases: HashMap::new(),
             pins: HashMap::new(),
-            prod: HashSet::new(),
+            prod: BTreeMap::new(),
             scorecards: HashMap::new(),
         };
         while !reader.is_empty() {
@@ -149,14 +153,15 @@ impl FileStore {
                 }
             }
             APPROVE | DEMOTE => {
-                let id = reader.id()?;
-                if !self.cases.contains_key(&id) {
-                    return Err(invalid("promotion references an unknown case"));
-                }
+                let id = reader.pin_id()?;
+                let Some(pin) = self.pins.get(&id) else {
+                    return Err(invalid("promotion references an unknown pin"));
+                };
+                let case = pin.case_id();
                 if tag == APPROVE {
-                    self.prod.insert(id);
-                } else {
-                    self.prod.remove(&id);
+                    self.prod.insert(case, id);
+                } else if self.prod.get(&case) == Some(&id) {
+                    self.prod.remove(&case);
                 }
             }
             SCORECARD => {
@@ -257,37 +262,41 @@ impl PinStore for FileStore {
     }
 }
 
-impl CasePromotion for FileStore {
-    fn approve(&mut self, id: &CaseId) -> Result<(), StoreError> {
-        if !self.cases.contains_key(id) {
-            return Err(StoreError::NotFound(*id));
-        }
-        if self.prod.contains(id) {
-            return Ok(());
+impl PinPromotion for FileStore {
+    fn approve(&mut self, id: &PinId) -> Result<Approval, StoreError> {
+        let pinned = self.load_pinned(id)?;
+        require_a_stated_requirement(&pinned)?;
+        let case = pinned.case_id();
+        if self.prod.get(&case) == Some(id) {
+            return Ok(Approval::Unchanged);
         }
         let mut record = vec![APPROVE];
         record.extend_from_slice(&id.digest());
         self.append(&record)?;
-        self.prod.insert(*id);
-        Ok(())
+        Ok(match self.prod.insert(case, *id) {
+            None => Approval::Added,
+            Some(previous) => Approval::Superseded(previous),
+        })
     }
 
-    fn demote(&mut self, id: &CaseId) -> Result<(), StoreError> {
-        if !self.cases.contains_key(id) {
-            return Err(StoreError::NotFound(*id));
-        }
-        if !self.prod.contains(id) {
+    fn demote(&mut self, id: &PinId) -> Result<(), StoreError> {
+        let case = self.load_pin(id)?.case_id();
+        if self.prod.get(&case) != Some(id) {
             return Ok(());
         }
         let mut record = vec![DEMOTE];
         record.extend_from_slice(&id.digest());
         self.append(&record)?;
-        self.prod.remove(id);
+        self.prod.remove(&case);
         Ok(())
     }
 
-    fn prod(&self) -> &HashSet<CaseId> {
-        &self.prod
+    fn approved(&self, case: &CaseId) -> Option<PinId> {
+        self.prod.get(case).copied()
+    }
+
+    fn prod(&self) -> Vec<PinId> {
+        self.prod.values().copied().collect()
     }
 }
 

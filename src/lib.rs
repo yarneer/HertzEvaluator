@@ -90,7 +90,7 @@ pub use compare::{compare_scorecards, ComparisonOutcome, ComparisonReport, Incom
 pub use encoding::ParseIdError;
 pub use file_store::FileStore;
 pub use pin::{Pin, PinId, PinnedCase};
-pub use promotion::CasePromotion;
+pub use promotion::{Approval, PinPromotion};
 pub use score::{
     score_run, CaseScore, CheckKind, CheckOutcome, CheckResult, RecordedRun, Scorecard,
 };
@@ -99,9 +99,9 @@ pub use store::{CaseStore, InMemoryStore, PinStore, ScorecardStore, StoreError};
 #[cfg(test)]
 mod tests {
     use super::{
-        compare_scorecards, score_run, Case, CaseId, CasePromotion, CaseStore, CheckKind,
-        CheckOutcome, ComparisonOutcome, FileStore, InMemoryStore, Incomparability, ParseIdError,
-        Pin, PinId, PinStore, PinnedCase, RecordedRun, Scorecard, ScorecardStore, StoreError,
+        compare_scorecards, score_run, Approval, Case, CaseId, CaseStore, CheckKind, CheckOutcome,
+        ComparisonOutcome, FileStore, InMemoryStore, Incomparability, ParseIdError, Pin, PinId,
+        PinPromotion, PinStore, PinnedCase, RecordedRun, Scorecard, ScorecardStore, StoreError,
     };
     use std::{
         fs,
@@ -267,56 +267,148 @@ mod tests {
     }
 
     #[test]
-    fn approval_promotes_only_the_exact_registered_id() {
+    fn approval_promotes_only_the_exact_registered_pin() {
         let mut store = InMemoryStore::new();
-        let approved = store.register(case()).unwrap();
-        let unreviewed = store
-            .register(Case::new("Unreviewed case.", ["Still loadable."]))
+        let case_id = store.register(case()).unwrap();
+        let approved = store
+            .register_pin(Pin::new(case_id, ["search"], NO_REQUIREMENT, None))
             .unwrap();
-        let missing = CaseId::from_digest([0; 32]);
+        let unreviewed = store
+            .register_pin(Pin::new(case_id, ["report"], NO_REQUIREMENT, None))
+            .unwrap();
+        let missing = Pin::new(case_id, ["deploy"], NO_REQUIREMENT, None).id();
 
-        store.approve(&approved).unwrap();
+        assert_eq!(store.approve(&approved), Ok(Approval::Added));
 
-        assert_eq!(store.prod().len(), 1);
-        assert!(store.prod().contains(&approved));
-        assert_eq!(store.approve(&missing), Err(StoreError::NotFound(missing)));
-        assert_eq!(store.prod().len(), 1);
-        assert!(store.prod().contains(&approved));
-        assert!(store.load(&unreviewed).is_ok());
-        assert!(!store.prod().contains(&unreviewed));
+        assert_eq!(store.prod(), [approved]);
+        assert_eq!(
+            store.approve(&missing),
+            Err(StoreError::PinNotFound(missing))
+        );
+        assert_eq!(store.prod(), [approved]);
+        assert!(store.load_pin(&unreviewed).is_ok());
+        assert_eq!(store.approved(&case_id), Some(approved));
     }
 
+    /// Approving a second pin for one case replaces the first, and says so.
+    ///
+    /// The requirements a case is held to are one standard, not a set, so a
+    /// gate can never score two standards for one case. A reviewer who
+    /// tightens a requirement is told which pin they displaced, because
+    /// replacing the standard silently is how a suite drifts.
     #[test]
-    fn modified_case_does_not_replace_approved_version() {
+    fn approving_a_second_pin_for_one_case_supersedes_the_first() {
         let mut store = InMemoryStore::new();
-        let original = case();
-        let original_id = store.register(original.clone()).unwrap();
-        store.approve(&original_id).unwrap();
-
-        let modified_id = store
-            .register(Case::new(
-                "Explain why the modified snapshot is safe.",
-                ["The regression suite passed."],
+        let case_id = store.register(case()).unwrap();
+        let first = store
+            .register_pin(Pin::new(case_id, ["search"], NO_REQUIREMENT, None))
+            .unwrap();
+        let stricter = store
+            .register_pin(Pin::new(
+                case_id,
+                ["search", "report"],
+                NO_REQUIREMENT,
+                None,
             ))
             .unwrap();
 
-        assert_ne!(modified_id, original_id);
-        assert_eq!(store.prod().len(), 1);
-        assert!(store.prod().contains(&original_id));
-        assert_eq!(store.load(&original_id), Ok(original));
+        assert_eq!(store.approve(&first), Ok(Approval::Added));
+        assert_eq!(store.approve(&first), Ok(Approval::Unchanged));
+        assert_eq!(store.approve(&stricter), Ok(Approval::Superseded(first)));
+
+        assert_eq!(store.prod(), [stricter]);
+        assert_eq!(store.approved(&case_id), Some(stricter));
+        assert!(store.load_pin(&first).is_ok());
+    }
+
+    /// A pin that states no requirement is a reviewer's mistake, caught while
+    /// the reviewer is still there.
+    ///
+    /// It can only ever score as no evidence, which a gate reads as a failure
+    /// it cannot explain. Refusing it at approval keeps `prod` a set of
+    /// standards that can actually be met.
+    #[test]
+    fn a_pin_that_states_no_requirement_cannot_be_approved() {
+        let mut store = InMemoryStore::new();
+        let empty_case = Case::new(
+            "Evaluate a run with no recorded constraint.",
+            NO_REQUIREMENT,
+        );
+        let case_id = store.register(empty_case).unwrap();
+        let states_nothing = store
+            .register_pin(Pin::new(case_id, NO_REQUIREMENT, NO_REQUIREMENT, None))
+            .unwrap();
+
+        assert_eq!(
+            store.approve(&states_nothing),
+            Err(StoreError::NoRequirementStated(states_nothing))
+        );
+        assert!(store.prod().is_empty());
+        assert!(store.load_pin(&states_nothing).is_ok());
     }
 
     #[test]
-    fn demotion_removes_prod_membership_without_rewriting_case() {
+    fn a_pin_on_a_modified_case_does_not_replace_the_approved_one() {
         let mut store = InMemoryStore::new();
-        let registered = case();
-        let id = store.register(registered.clone()).unwrap();
+        let approved = deployment_pin(&mut store).pin_id();
+        store.approve(&approved).unwrap();
+
+        let modified_id = store
+            .register(Case::new(
+                "Evaluate a modified recorded deployment check.",
+                ["The regression suite passed."],
+            ))
+            .unwrap();
+        let modified = store
+            .register_pin(Pin::new(modified_id, ["search"], NO_REQUIREMENT, None))
+            .unwrap();
+
+        assert_ne!(modified, approved);
+        assert_eq!(store.prod(), [approved]);
+        assert_eq!(store.approved(&modified_id), None);
+    }
+
+    #[test]
+    fn demotion_removes_approval_without_unregistering_the_pin() {
+        let mut store = InMemoryStore::new();
+        let pinned = deployment_pin(&mut store);
+        let id = pinned.pin_id();
         store.approve(&id).unwrap();
 
         store.demote(&id).unwrap();
 
         assert!(store.prod().is_empty());
-        assert_eq!(store.load(&id), Ok(registered));
+        assert_eq!(store.approved(&pinned.case_id()), None);
+        assert_eq!(store.load_pinned(&id), Ok(pinned));
+        assert_eq!(store.demote(&id), Ok(()));
+    }
+
+    /// The approved suite is what a gate scores, with no selection policy left
+    /// to the caller.
+    #[test]
+    fn the_approved_suite_scores_the_approved_standard() {
+        let mut store = InMemoryStore::new();
+        let pinned = deployment_pin(&mut store);
+        let strict = pinned.pin_id();
+        let lenient = store
+            .register_pin(Pin::new(
+                pinned.case_id(),
+                ["search", "report"],
+                NO_REQUIREMENT,
+                None,
+            ))
+            .unwrap();
+
+        store.approve(&strict).unwrap();
+        let under_strict = score_run(&passing_run(), &store.prod_suite().unwrap());
+        store.approve(&lenient).unwrap();
+        let under_lenient = score_run(&passing_run(), &store.prod_suite().unwrap());
+
+        assert_eq!(under_strict.cases().len(), 1);
+        assert_eq!(under_strict.cases()[0].pin_id(), strict);
+        assert_eq!(under_strict.evaluated_checks(), 4);
+        assert_eq!(under_lenient.cases()[0].pin_id(), lenient);
+        assert_eq!(under_lenient.evaluated_checks(), 2);
     }
 
     fn deployment_case() -> Case {
@@ -796,17 +888,18 @@ mod tests {
     }
 
     #[test]
-    fn scoring_unreviewed_cases_does_not_change_storage_or_prod() {
-        let (id, case, pinned) = scoring_case();
+    fn scoring_an_unapproved_pin_does_not_change_storage_or_prod() {
         let mut store = InMemoryStore::new();
-        assert_eq!(store.register(case.clone()), Ok(id));
-        let prod_before = store.prod().clone();
+        let pinned = deployment_pin(&mut store);
+        let prod_before = store.prod();
 
-        let _ = score_run(&passing_run(), &[pinned]);
+        let scorecard = score_run(&passing_run(), std::slice::from_ref(&pinned));
 
+        assert!(scorecard.passed());
         assert!(store.prod().is_empty());
-        assert_eq!(store.prod(), &prod_before);
-        assert_eq!(store.load(&id), Ok(case));
+        assert_eq!(store.prod(), prod_before);
+        assert_eq!(store.load(&pinned.case_id()), Ok(deployment_case()));
+        assert_eq!(store.load_pinned(&pinned.pin_id()), Ok(pinned));
     }
 
     /// A stored outcome that contradicts its pin is refused, not believed.
@@ -999,42 +1092,45 @@ mod tests {
         ))
     }
 
-    fn exercise_store<S>(store: &mut S) -> (CaseId, CaseId, Scorecard)
+    fn exercise_store<S>(store: &mut S) -> (PinId, PinId, Scorecard)
     where
-        S: PinStore + CasePromotion + ScorecardStore,
+        S: PinPromotion + ScorecardStore,
     {
-        let original = case();
-        let original_id = store.register(original.clone()).unwrap();
-        store.approve(&original_id).unwrap();
-        let modified = Case::new(
-            "Explain why the modified snapshot is safe.",
-            ["The regression suite passed."],
-        );
-        let modified_id = store.register(modified).unwrap();
-        let pinned = pin_case(
+        let approved = pin_case(
             store,
-            original,
+            case(),
             ["search", "report"],
             ["plan", "search", "report"],
             Some(Duration::from_millis(100)),
         );
-        let scorecard = score_run(&passing_run(), &[pinned]);
+        assert_eq!(store.approve(&approved.pin_id()), Ok(Approval::Added));
+        let unapproved = pin_case(
+            store,
+            Case::new(
+                "Explain why the modified snapshot is safe.",
+                ["The regression suite passed."],
+            ),
+            ["search", "report"],
+            ["plan", "search", "report"],
+            Some(Duration::from_millis(100)),
+        );
+        let scorecard = score_run(&passing_run(), &[approved.clone()]);
         store.save_scorecard("candidate", &scorecard).unwrap();
-        (original_id, modified_id, scorecard)
+        (approved.pin_id(), unapproved.pin_id(), scorecard)
     }
 
     #[test]
     fn file_store_survives_a_new_instance() {
         let path = temp_store("reopen");
-        let (original_id, modified_id, expected_scorecard) = {
+        let (approved, unapproved, expected_scorecard) = {
             let mut store = FileStore::open(&path).unwrap();
             exercise_store(&mut store)
         };
 
         let store = FileStore::open(&path).unwrap();
-        assert_eq!(store.load(&original_id), Ok(case()));
-        assert!(store.prod().contains(&original_id));
-        assert!(!store.prod().contains(&modified_id));
+        assert_eq!(store.load_pinned(&approved).unwrap().case(), &case());
+        assert_eq!(store.prod(), [approved]);
+        assert!(store.load_pin(&unapproved).is_ok());
         let loaded = store.load_scorecard("candidate").unwrap();
         assert_eq!(loaded, expected_scorecard);
         assert_eq!(
@@ -1056,7 +1152,16 @@ mod tests {
 
         assert_eq!(memory_result, file_result);
         assert_eq!(memory.prod(), file.prod());
-        assert_eq!(memory.load(&memory_result.0), file.load(&file_result.0));
+        assert_eq!(memory.pins(), file.pins());
+        assert_eq!(
+            memory.load_pinned(&memory_result.0),
+            file.load_pinned(&file_result.0)
+        );
+        assert_eq!(
+            memory.prod_suite().unwrap(),
+            file.prod_suite().unwrap(),
+            "the two backends approved different suites"
+        );
         assert_eq!(
             memory.load_scorecard("candidate"),
             file.load_scorecard("candidate")
