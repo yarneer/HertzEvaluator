@@ -16,6 +16,13 @@ use std::io::{self, Write};
 /// The output format tag, the first field of every object.
 pub(crate) const FORMAT: &str = "hertz-report-v1";
 
+/// This binary's version, as every report carries it.
+///
+/// A verdict is only reproducible from the bytes handed in if you can also tell
+/// which evaluator produced it. The report format version says what the object
+/// looks like; this says what judged.
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// One JSON object being written, which owns the comma between its fields.
 ///
 /// The comma is the only state, and it is not reachable from outside, so

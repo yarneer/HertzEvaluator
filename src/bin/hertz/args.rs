@@ -16,6 +16,8 @@ const DEFAULT_STORE: &str = ".hertz";
 pub(crate) enum Command {
     /// Write the usage text.
     Help { requested: bool },
+    /// Write this binary's version.
+    Version,
     /// Register a case and a pin over it.
     ///
     /// This carries the [`Case`] and the pin's requirements separately rather
@@ -118,6 +120,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
     };
     match subcommand.to_str() {
         Some("help" | "--help" | "-h") => Ok(Command::Help { requested: true }),
+        Some("version" | "--version" | "-V") => Ok(Command::Version),
         Some("pin") => pin(&mut args),
         Some("approve") => promote(&mut args, "approve"),
         Some("demote") => promote(&mut args, "demote"),

@@ -1,6 +1,6 @@
 [package]
 name = "hertz-evaluator"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 # The store takes an exclusive `File::lock` on every read and append, which is
 # the newest standard-library API this crate depends on.

@@ -20,6 +20,8 @@ pub(crate) struct Listing {
 
 /// What a command produced, before it became a status or a JSON object.
 pub(crate) enum Outcome {
+    /// This binary's version was asked for.
+    Versioned,
     /// The usage text was asked for, or no command was given.
     Helped {
         requested: bool,
@@ -54,6 +56,7 @@ pub(crate) enum Outcome {
 impl Outcome {
     pub(crate) const fn command(&self) -> &'static str {
         match self {
+            Self::Versioned => "version",
             Self::Helped { .. } => "help",
             Self::Pinned { .. } => "pin",
             Self::Approved { .. } => "approve",
@@ -77,6 +80,7 @@ impl Outcome {
                     Status::Usage
                 }
             }
+            Self::Versioned => Status::Ok,
             Self::Pinned { .. } | Self::Approved { .. } | Self::Demoted { .. } => Status::Ok,
             Self::Listed { .. } => Status::Ok,
             Self::Scored { scorecard, .. } => scored_status(scorecard),
@@ -93,11 +97,18 @@ impl Outcome {
     pub(crate) fn write_json(&self, out: &mut dyn Write, status: Status) -> io::Result<()> {
         let mut object = Object::new(out)?;
         object.text("format", json::FORMAT)?;
+        // Provenance, on every report and not only on `version`. A stored
+        // scorecard is only evidence if you can say which evaluator produced
+        // it, and two verdicts are only comparable by hand if they came from
+        // the same one.
+        object.text("tool_version", json::VERSION)?;
         object.text("command", self.command())?;
         object.text("status", status.name())?;
         object.number("code", u64::from(status.code()))?;
         match self {
-            Self::Helped { .. } => {}
+            // Both carry nothing past the fields every report has, and for
+            // `version` the `tool_version` field above is the whole answer.
+            Self::Versioned | Self::Helped { .. } => {}
             Self::Pinned { pin, case } => {
                 object.text("pin", &pin.to_string())?;
                 object.text("case", &case.to_string())?;
@@ -200,6 +211,7 @@ impl Outcome {
         err: &mut dyn Write,
     ) -> io::Result<()> {
         match self {
+            Self::Versioned => writeln!(err, "hertz {}", json::VERSION),
             Self::Helped { requested } => {
                 if !requested {
                     writeln!(err, "hertz: no command given")?;
@@ -469,6 +481,7 @@ handed to it, so there is no flag that starts one.
   hertz score    [--store DIR] --run FILE [--save NAME] [--pin ID]...
   hertz compare  [--store DIR] --candidate NAME --baseline NAME
                  [--allow-first-run]
+  hertz version  (also --version, -V)
 
 --store defaults to .hertz. Repeated --fact, --tool and --step accumulate in
 the order given, which is part of what the pin addresses. Repeated --pin is
@@ -498,7 +511,9 @@ not.
 
 One newline-terminated hertz-report-v1 JSON object goes to stdout. Its status
 field carries every state the library distinguishes, including the ones the
-exit code groups together. This text and every explanation go to stderr.
+exit code groups together, and its tool_version field says which hertz produced
+it, so a stored scorecard can be traced to the evaluator that judged it. This
+text and every explanation go to stderr.
 
 A recorded run file is hertz-run-v1. An unknown key is refused:
 
@@ -797,6 +812,7 @@ mod tests {
         let nothing = score_run(&passing(), &[nothing_stated()]);
 
         vec![
+            ("version", Outcome::Versioned),
             ("help", Outcome::Helped { requested: true }),
             ("help-unasked", Outcome::Helped { requested: false }),
             (
@@ -946,6 +962,32 @@ mod tests {
     /// one or dropping one cannot pass. The ids are interpolated from the
     /// values under test rather than written out: the digests are frozen by the
     /// library's own encoding tests, and what this pins is the report.
+    /// The golden table interpolates the version, so it cannot catch a wrong
+    /// one. This can.
+    #[test]
+    fn every_report_carries_this_binarys_version() {
+        let reported = json(&Outcome::Versioned);
+        assert!(
+            reported.contains(&format!(
+                r#""tool_version":"{}""#,
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{reported}"
+        );
+        // Not only on `version`: a scorecard's provenance is the point.
+        let scored = json(&Outcome::Scored {
+            scorecard: score(&["search"], &[], None, &passing()),
+            saved: None,
+        });
+        assert!(
+            scored.contains(&format!(
+                r#""tool_version":"{}""#,
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{scored}"
+        );
+    }
+
     #[test]
     fn the_report_bytes_are_pinned_for_every_state() {
         let scored = pinned(&["search"], &[], Some(100));
@@ -960,106 +1002,115 @@ mod tests {
 
         let golden: Vec<(&str, String)> = vec![
             (
+                "version",
+                r#"{"format":"hertz-report-v1","tool_version":"<V>","command":"version","status":"Ok","code":0}"#.to_owned(),
+            ),
+            (
                 "help",
-                r#"{"format":"hertz-report-v1","command":"help","status":"Ok","code":0}"#.to_owned(),
+                r#"{"format":"hertz-report-v1","tool_version":"<V>","command":"help","status":"Ok","code":0}"#.to_owned(),
             ),
             (
                 "help-unasked",
-                r#"{"format":"hertz-report-v1","command":"help","status":"Usage","code":64}"#.to_owned(),
+                r#"{"format":"hertz-report-v1","tool_version":"<V>","command":"help","status":"Usage","code":64}"#.to_owned(),
             ),
             (
                 "pin",
                 format!(
-                    r#"{{"format":"hertz-report-v1","command":"pin","status":"Ok","code":0,"pin":"{pin}","case":"{case}"}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"pin","status":"Ok","code":0,"pin":"{pin}","case":"{case}"}}"#
                 ),
             ),
             (
                 "approve-added",
                 format!(
-                    r#"{{"format":"hertz-report-v1","command":"approve","status":"Ok","code":0,"pin":"{pin}","approval":"Added","superseded":null}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"approve","status":"Ok","code":0,"pin":"{pin}","approval":"Added","superseded":null}}"#
                 ),
             ),
             (
                 "approve-unchanged",
                 format!(
-                    r#"{{"format":"hertz-report-v1","command":"approve","status":"Ok","code":0,"pin":"{pin}","approval":"Unchanged","superseded":null}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"approve","status":"Ok","code":0,"pin":"{pin}","approval":"Unchanged","superseded":null}}"#
                 ),
             ),
             (
                 "approve-superseded",
                 format!(
-                    r#"{{"format":"hertz-report-v1","command":"approve","status":"Ok","code":0,"pin":"{pin}","approval":"Superseded","superseded":"{other}"}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"approve","status":"Ok","code":0,"pin":"{pin}","approval":"Superseded","superseded":"{other}"}}"#
                 ),
             ),
             (
                 "demote",
                 format!(
-                    r#"{{"format":"hertz-report-v1","command":"demote","status":"Ok","code":0,"pin":"{pin}"}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"demote","status":"Ok","code":0,"pin":"{pin}"}}"#
                 ),
             ),
             (
                 "list-empty",
-                r#"{"format":"hertz-report-v1","command":"list","status":"Ok","code":0,"prod_only":true,"pins":[]}"#.to_owned(),
+                r#"{"format":"hertz-report-v1","tool_version":"<V>","command":"list","status":"Ok","code":0,"prod_only":true,"pins":[]}"#.to_owned(),
             ),
             (
                 "list-one",
                 format!(
-                    r#"{{"format":"hertz-report-v1","command":"list","status":"Ok","code":0,"prod_only":false,"pins":[{{"pin":"{pin}","case":"{case}","wording":"Evaluate a recorded deployment check.","facts":["The regression suite passed."],"tools":["search"],"steps":[],"latency_ms":100,"approved":true}}]}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"list","status":"Ok","code":0,"prod_only":false,"pins":[{{"pin":"{pin}","case":"{case}","wording":"Evaluate a recorded deployment check.","facts":["The regression suite passed."],"tools":["search"],"steps":[],"latency_ms":100,"approved":true}}]}}"#
                 ),
             ),
             (
                 "score-passed",
                 format!(
-                    r#"{{"format":"hertz-report-v1","command":"score","status":"Passed","code":0,"passed":true,"evaluated_checks":3,"passed_checks":3,"failed_checks":0,"saved":"baseline","scores":[{{"pin":"{pin}","case":"{case}","passed":true,"checks":{{"RequiredFacts":"Passed","RequiredTools":"Passed","Trajectory":"NotEvaluated","Latency":"Passed"}}}}]}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"score","status":"Passed","code":0,"passed":true,"evaluated_checks":3,"passed_checks":3,"failed_checks":0,"saved":"baseline","scores":[{{"pin":"{pin}","case":"{case}","passed":true,"checks":{{"RequiredFacts":"Passed","RequiredTools":"Passed","Trajectory":"NotEvaluated","Latency":"Passed"}}}}]}}"#
                 ),
             ),
             (
                 "score-checkfailed",
                 format!(
-                    r#"{{"format":"hertz-report-v1","command":"score","status":"CheckFailed","code":4,"passed":false,"evaluated_checks":3,"passed_checks":2,"failed_checks":1,"saved":null,"scores":[{{"pin":"{pin}","case":"{case}","passed":false,"checks":{{"RequiredFacts":"Passed","RequiredTools":"Failed","Trajectory":"NotEvaluated","Latency":"Passed"}}}}]}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"score","status":"CheckFailed","code":4,"passed":false,"evaluated_checks":3,"passed_checks":2,"failed_checks":1,"saved":null,"scores":[{{"pin":"{pin}","case":"{case}","passed":false,"checks":{{"RequiredFacts":"Passed","RequiredTools":"Failed","Trajectory":"NotEvaluated","Latency":"Passed"}}}}]}}"#
                 ),
             ),
             (
                 "score-noevidence",
                 format!(
-                    r#"{{"format":"hertz-report-v1","command":"score","status":"NoEvidence","code":5,"passed":false,"evaluated_checks":0,"passed_checks":0,"failed_checks":0,"saved":null,"scores":[{{"pin":"{empty_pin}","case":"{empty_case}","passed":false,"checks":{{"RequiredFacts":"NotEvaluated","RequiredTools":"NotEvaluated","Trajectory":"NotEvaluated","Latency":"NotEvaluated"}}}}]}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"score","status":"NoEvidence","code":5,"passed":false,"evaluated_checks":0,"passed_checks":0,"failed_checks":0,"saved":null,"scores":[{{"pin":"{empty_pin}","case":"{empty_case}","passed":false,"checks":{{"RequiredFacts":"NotEvaluated","RequiredTools":"NotEvaluated","Trajectory":"NotEvaluated","Latency":"NotEvaluated"}}}}]}}"#
                 ),
             ),
             (
                 "compare-improved",
-                r#"{"format":"hertz-report-v1","command":"compare","status":"Improved","code":0,"outcome":"Improved","incomparability":null,"baseline_passed_checks":2,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+                r#"{"format":"hertz-report-v1","tool_version":"<V>","command":"compare","status":"Improved","code":0,"outcome":"Improved","incomparability":null,"baseline_passed_checks":2,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
             ),
             (
                 "compare-unchanged",
-                r#"{"format":"hertz-report-v1","command":"compare","status":"Unchanged","code":0,"outcome":"Unchanged","incomparability":null,"baseline_passed_checks":3,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+                r#"{"format":"hertz-report-v1","tool_version":"<V>","command":"compare","status":"Unchanged","code":0,"outcome":"Unchanged","incomparability":null,"baseline_passed_checks":3,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
             ),
             (
                 "compare-regressed",
-                r#"{"format":"hertz-report-v1","command":"compare","status":"Regressed","code":1,"outcome":"Regressed","incomparability":null,"baseline_passed_checks":3,"candidate_passed_checks":2,"candidate_failed_checks":1,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+                r#"{"format":"hertz-report-v1","tool_version":"<V>","command":"compare","status":"Regressed","code":1,"outcome":"Regressed","incomparability":null,"baseline_passed_checks":3,"candidate_passed_checks":2,"candidate_failed_checks":1,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
             ),
             (
                 "compare-checkfailed",
-                r#"{"format":"hertz-report-v1","command":"compare","status":"CheckFailed","code":4,"outcome":"Unchanged","incomparability":null,"baseline_passed_checks":2,"candidate_passed_checks":2,"candidate_failed_checks":1,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+                r#"{"format":"hertz-report-v1","tool_version":"<V>","command":"compare","status":"CheckFailed","code":4,"outcome":"Unchanged","incomparability":null,"baseline_passed_checks":2,"candidate_passed_checks":2,"candidate_failed_checks":1,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
             ),
             (
                 "compare-noevidence",
-                r#"{"format":"hertz-report-v1","command":"compare","status":"NoEvidence","code":5,"outcome":"Unchanged","incomparability":null,"baseline_passed_checks":0,"candidate_passed_checks":0,"candidate_failed_checks":0,"candidate_evaluated_checks":0,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+                r#"{"format":"hertz-report-v1","tool_version":"<V>","command":"compare","status":"NoEvidence","code":5,"outcome":"Unchanged","incomparability":null,"baseline_passed_checks":0,"candidate_passed_checks":0,"candidate_failed_checks":0,"candidate_evaluated_checks":0,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
             ),
             (
                 "compare-firstrun",
-                r#"{"format":"hertz-report-v1","command":"compare","status":"FirstRun","code":3,"outcome":"FirstRun","incomparability":null,"baseline_passed_checks":null,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+                r#"{"format":"hertz-report-v1","tool_version":"<V>","command":"compare","status":"FirstRun","code":3,"outcome":"FirstRun","incomparability":null,"baseline_passed_checks":null,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":false,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
             ),
             (
                 "compare-firstrun-allowed",
-                r#"{"format":"hertz-report-v1","command":"compare","status":"FirstRun","code":0,"outcome":"FirstRun","incomparability":null,"baseline_passed_checks":null,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":true,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
+                r#"{"format":"hertz-report-v1","tool_version":"<V>","command":"compare","status":"FirstRun","code":0,"outcome":"FirstRun","incomparability":null,"baseline_passed_checks":null,"candidate_passed_checks":3,"candidate_failed_checks":0,"candidate_evaluated_checks":3,"allow_first_run":true,"baseline_only":[],"candidate_only":[]}"#.to_owned(),
             ),
             (
                 "compare-incomparable",
                 format!(
-                    r#"{{"format":"hertz-report-v1","command":"compare","status":"Incomparable","code":2,"outcome":"Incomparable","incomparability":"StatedRequirementsDiffer","baseline_passed_checks":3,"candidate_passed_checks":4,"candidate_failed_checks":0,"candidate_evaluated_checks":4,"allow_first_run":false,"baseline_only":["{pin}"],"candidate_only":["{other}"]}}"#
+                    r#"{{"format":"hertz-report-v1","tool_version":"<V>","command":"compare","status":"Incomparable","code":2,"outcome":"Incomparable","incomparability":"StatedRequirementsDiffer","baseline_passed_checks":3,"candidate_passed_checks":4,"candidate_failed_checks":0,"candidate_evaluated_checks":4,"allow_first_run":false,"baseline_only":["{pin}"],"candidate_only":["{other}"]}}"#
                 ),
             ),
         ];
+
+        let golden: Vec<(&str, String)> = golden
+            .into_iter()
+            .map(|(label, expected)| (label, expected.replace("<V>", crate::json::VERSION)))
+            .collect();
 
         let actual: Vec<(&str, String)> = every_state()
             .iter()
@@ -1083,8 +1134,10 @@ mod tests {
             let mut err = Vec::new();
             outcome.explain(None, status, &mut err).unwrap();
             let explained = !err.is_empty();
+            // `version` joins `help`: a meta command whose human form is the
+            // text on stderr, reaching no verdict and opening no gate.
             let expected = !status.gate_open()
-                || matches!(outcome, Outcome::Helped { .. })
+                || matches!(outcome, Outcome::Helped { .. } | Outcome::Versioned)
                 || matches!(
                     outcome,
                     Outcome::Approved {

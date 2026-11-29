@@ -16,11 +16,11 @@ reproducible from those bytes.
 
 ## Status
 
-Version `0.0.1`, `publish = false`. One dependency, `sha2`. Ships a library and
+Version `0.1.0`, `publish = false`. One dependency, `sha2`. Ships a library and
 a `hertz` binary for CI harnesses.
 
 ```bash
-cargo test                                # 127 tests: library, binary, integration
+cargo test                                # 130 tests: library, binary, integration
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
@@ -56,10 +56,18 @@ hertz list    --store .hertz --prod
 # Then, per candidate snapshot.
 hertz score   --store .hertz --run artifacts/snapshot.run --save candidate
 hertz compare --store .hertz --candidate candidate --baseline baseline
+
+# Which evaluator is this?
+hertz version          # also --version, -V
 ```
 
 `--store` defaults to `.hertz`. Every command writes one newline-terminated
 `hertz-report-v1` JSON object to stdout; human text goes to stderr only.
+
+Every report carries a `tool_version` field. The format version says what the
+object looks like; `tool_version` says what judged. A verdict is only
+reproducible from the bytes handed in if you can also tell which evaluator
+produced it, so a stored scorecard can be traced back to one.
 
 ### Exit codes
 
