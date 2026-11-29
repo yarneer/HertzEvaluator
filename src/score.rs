@@ -1,9 +1,20 @@
-use crate::{CaseId, PinId, PinnedCase};
-use std::{fmt, time::Duration};
+use crate::{
+    encoding::{parse_digest, put_duration, put_string, put_strings, write_digest, ParseIdError},
+    CaseId, PinId, PinnedCase,
+};
+use sha2::{Digest, Sha256};
+use std::{fmt, str::FromStr, time::Duration};
+
+const RUN_ID_PREFIX: &[u8] = b"hertz-evaluator.run.v1\0";
+const RUN_ID_TEXT: &str = "run-v1-sha256:";
 
 /// One completed run, recorded before scoring begins.
+///
+/// A run is immutable, and its id is computed once from the content below, so
+/// no field can change under an id.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordedRun {
+    id: RunId,
     output: String,
     tools: Vec<String>,
     trajectory: Vec<String>,
@@ -18,12 +29,64 @@ impl RecordedRun {
         trajectory: impl IntoIterator<Item = impl Into<String>>,
         elapsed: Duration,
     ) -> Self {
+        let output = output.into();
+        let tools: Vec<String> = tools.into_iter().map(Into::into).collect();
+        let trajectory: Vec<String> = trajectory.into_iter().map(Into::into).collect();
         Self {
-            output: output.into(),
-            tools: tools.into_iter().map(Into::into).collect(),
-            trajectory: trajectory.into_iter().map(Into::into).collect(),
+            id: RunId::of(&output, &tools, &trajectory, elapsed),
+            output,
+            tools,
+            trajectory,
             elapsed,
         }
+    }
+
+    /// Returns this run's content address.
+    pub const fn id(&self) -> RunId {
+        self.id
+    }
+}
+
+/// A version-1, SHA-256 content address for a [`RecordedRun`].
+///
+/// The encoding is frozen and documented in the crate root. A `RunId` is a
+/// different kind of value from a [`CaseId`] or a [`PinId`]: they do not
+/// convert, and their text forms carry different prefixes.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RunId([u8; 32]);
+
+impl RunId {
+    /// Returns the underlying SHA-256 digest.
+    pub const fn digest(self) -> [u8; 32] {
+        self.0
+    }
+
+    fn of(output: &str, tools: &[String], trajectory: &[String], elapsed: Duration) -> Self {
+        let mut encoded = Vec::new();
+        encoded.extend_from_slice(RUN_ID_PREFIX);
+        put_string(&mut encoded, output);
+        put_strings(&mut encoded, tools);
+        put_strings(&mut encoded, trajectory);
+        put_duration(&mut encoded, Some(elapsed));
+        Self(Sha256::digest(encoded).into())
+    }
+}
+
+impl fmt::Display for RunId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_digest(formatter, RUN_ID_TEXT, &self.0)
+    }
+}
+
+impl FromStr for RunId {
+    type Err = ParseIdError;
+
+    /// Parses the display form, the only public way to build a `RunId` from text.
+    ///
+    /// A digest arriving from outside is therefore checked for its kind and its
+    /// shape before it can name a run.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        parse_digest(RUN_ID_TEXT, text).map(Self)
     }
 }
 

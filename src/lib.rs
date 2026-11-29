@@ -53,6 +53,30 @@
 //! [`Pin::required_tools`] disagree with what was registered, and a pin is a
 //! reviewed artifact whose text must read back exactly.
 //!
+//! # Run identity encoding
+//!
+//! [`RunId`] version 1 is SHA-256 over this canonical byte sequence:
+//!
+//! 1. the ASCII bytes `hertz-evaluator.run.v1`, followed by one zero byte;
+//! 2. the run output as an unsigned 64-bit big-endian byte length followed by
+//!    its UTF-8 bytes;
+//! 3. the tool names as an unsigned 64-bit big-endian count, followed by each
+//!    name as an unsigned 64-bit big-endian byte length and its UTF-8 bytes;
+//! 4. the trajectory steps, encoded exactly as the tools are; and
+//! 5. the elapsed time as one byte `1`, followed by the whole seconds as an
+//!    unsigned 64-bit big-endian integer and the sub-second nanoseconds as an
+//!    unsigned 32-bit big-endian integer, which is what [`PinId`] version 1
+//!    writes for a latency ceiling that is present.
+//!
+//! Strings are encoded exactly as supplied and order is significant, as for
+//! [`CaseId`]. The display form is `run-v1-sha256:` followed by the lowercase
+//! hexadecimal digest, and `FromStr` is the only public way to build a `RunId`
+//! from text, so a `case-v1-sha256:` or `pin-v1-sha256:` text fails as a
+//! [`ParseIdError::WrongPrefix`] instead of naming a run. A [`RecordedRun`]
+//! computes its id when it is constructed, so a run whose id disagrees with its
+//! content cannot exist. This encoding and hash are frozen for version 1; any
+//! future change must use a new `RunId` version.
+//!
 //! # What is approved
 //!
 //! A [`Pin`] is the standard a case is held to: the tool, trajectory and
@@ -102,11 +126,12 @@
 //!
 //! # Re-baselining
 //!
-//! Nothing content-addresses a recorded run, so a named scorecard is not a
+//! A recorded run has a [`RunId`], and the `score` report prints it. The store
+//! does not keep the run yet, so a named scorecard is still not a
 //! self-sufficient baseline. After any requirement edit, the one repair for an
 //! incomparable pair is to re-score the baseline's recorded run under the new
-//! pins, which means a harness has to keep the recorded run bytes and not only
-//! the scorecard. `hertz score --run baseline.run --save baseline` is the
+//! pins, which means a harness still has to keep the recorded run bytes and not
+//! only the scorecard. `hertz score --run baseline.run --save baseline` is the
 //! supported path.
 
 mod case;
@@ -125,7 +150,7 @@ pub use file_store::FileStore;
 pub use pin::{Pin, PinId, PinnedCase};
 pub use promotion::{Approval, PinPromotion};
 pub use score::{
-    score_run, CaseScore, CheckKind, CheckOutcome, CheckResult, RecordedRun, Scorecard,
+    score_run, CaseScore, CheckKind, CheckOutcome, CheckResult, RecordedRun, RunId, Scorecard,
 };
 pub use store::{CaseStore, InMemoryStore, PinStore, ScorecardStore, StoreError};
 
@@ -134,7 +159,8 @@ mod tests {
     use super::{
         compare_scorecards, score_run, Approval, Case, CaseId, CaseStore, CheckKind, CheckOutcome,
         ComparisonOutcome, FileStore, InMemoryStore, Incomparability, ParseIdError, Pin, PinId,
-        PinPromotion, PinStore, PinnedCase, RecordedRun, Scorecard, ScorecardStore, StoreError,
+        PinPromotion, PinStore, PinnedCase, RecordedRun, RunId, Scorecard, ScorecardStore,
+        StoreError,
     };
     use std::{
         fs,
@@ -234,6 +260,120 @@ mod tests {
         assert_eq!(stated.required_tools(), ["search", "report"]);
         assert_eq!(stated.required_trajectory(), ["plan", "search", "report"]);
         assert_eq!(stated.latency_ceiling(), Some(Duration::from_millis(100)));
+    }
+
+    /// The `run-v1` digest here was computed from the byte sequence the crate
+    /// root documents, independently of this implementation. The run is the one
+    /// `examples/fixtures/pass.run` records.
+    #[test]
+    fn a_run_addresses_its_output_tools_trajectory_and_elapsed_time() {
+        let run = RecordedRun::new(
+            "The regression suite passed.",
+            ["search", "report"],
+            ["plan", "search", "report", "finish"],
+            Duration::from_millis(80),
+        );
+
+        assert_eq!(
+            run.id().to_string(),
+            "run-v1-sha256:92f77bf4f248bcdfa09b7f53fe9eafdb6e0133bda146b8855aa63ff9aacdbf76"
+        );
+    }
+
+    /// Each expected address was derived from the documented bytes the same way.
+    #[test]
+    fn a_run_that_differs_in_any_component_has_a_different_address() {
+        const BASE: &str =
+            "run-v1-sha256:92f77bf4f248bcdfa09b7f53fe9eafdb6e0133bda146b8855aa63ff9aacdbf76";
+        let output = "The regression suite passed.";
+        let tools = ["search", "report"];
+        let steps = ["plan", "search", "report", "finish"];
+        let elapsed = Duration::from_millis(80);
+
+        let variants = [
+            (
+                "the output",
+                RecordedRun::new("No result was recorded.", tools, steps, elapsed).id(),
+                "run-v1-sha256:11e2af8b1284f8503701a083f49f933524b0ec9bf84885183cf7a4c10d6ffa1d",
+            ),
+            (
+                "the tools, to search alone",
+                RecordedRun::new(output, ["search"], steps, elapsed).id(),
+                "run-v1-sha256:bf28e2b01a37759ceb4681e5b967c7c5bafe02ae3dee1159b0790ca271f5a82a",
+            ),
+            (
+                "the step order",
+                RecordedRun::new(
+                    output,
+                    tools,
+                    ["plan", "report", "search", "finish"],
+                    elapsed,
+                )
+                .id(),
+                "run-v1-sha256:bf20d6fee209d9e602d6463f81b10abd761918d953110ae45f77db568b55d86b",
+            ),
+            (
+                "the elapsed time, to 101 ms",
+                RecordedRun::new(output, tools, steps, Duration::from_millis(101)).id(),
+                "run-v1-sha256:e89c54f8b28644948fd4a56ee9b77a36c3ae40eafd19caf4d66bb5ac5d15f710",
+            ),
+            (
+                "the tool order",
+                RecordedRun::new(output, ["report", "search"], steps, elapsed).id(),
+                "run-v1-sha256:e7b9572c1e69a46f7a7f0e6fd8e4d540974460c099d60e77b56feb4f0fd9753d",
+            ),
+            (
+                "everything, to an empty run",
+                RecordedRun::new("", NO_REQUIREMENT, NO_REQUIREMENT, Duration::ZERO).id(),
+                "run-v1-sha256:369b736a7542133ab1cc2037d5e32eab71c934f6291ffe80030bf6237d81b106",
+            ),
+            (
+                "the elapsed time, to 1.5 s",
+                RecordedRun::new(output, tools, steps, Duration::from_millis(1500)).id(),
+                "run-v1-sha256:7f7312e7521a1fea6cba6386ffa41cb6541ff91793a8b9103596bd304bea0041",
+            ),
+        ];
+
+        for (changed, id, expected) in variants {
+            assert_eq!(id.to_string(), expected, "changing {changed}");
+            assert_ne!(id.to_string(), BASE, "changing {changed}");
+        }
+    }
+
+    #[test]
+    fn two_identical_runs_have_the_same_address() {
+        let first = RecordedRun::new("Done.", ["search"], ["plan"], Duration::from_millis(5));
+        let second = RecordedRun::new("Done.", ["search"], ["plan"], Duration::from_millis(5));
+
+        assert_eq!(first.id(), second.id());
+    }
+
+    #[test]
+    fn a_run_id_round_trips_its_text_and_case_and_pin_id_texts_are_refused() {
+        let run = RecordedRun::new("Done.", ["search"], ["plan"], Duration::from_millis(5));
+
+        assert_eq!(run.id().to_string().parse(), Ok(run.id()));
+        for other_kind in [
+            "case-v1-sha256:c40e83946e79db11ae7c1a939a42806e0fb378e9cea7d451208d4a1a73d5bc59",
+            "pin-v1-sha256:f1817f042c6164aad57016dc23fbf8118d88fb64c156f1e8a7f80c47e1fb1c66",
+        ] {
+            assert_eq!(
+                other_kind.parse::<RunId>(),
+                Err(ParseIdError::WrongPrefix {
+                    expected: "run-v1-sha256:"
+                }),
+                "{other_kind}"
+            );
+        }
+        assert_eq!(
+            "run-v1-sha256:abc".parse::<RunId>(),
+            Err(ParseIdError::BadDigest)
+        );
+        assert_eq!(
+            "run-v1-sha256:92F77BF4F248BCDFA09B7F53FE9EAFDB6E0133BDA146B8855AA63FF9AACDBF76"
+                .parse::<RunId>(),
+            Err(ParseIdError::BadDigest)
+        );
     }
 
     /// A permuted tool list judges a run identically but is a different pin.
