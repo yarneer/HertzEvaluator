@@ -269,7 +269,6 @@ mod tests {
         assert_ne!(original, check_edit);
     }
 
-    /// Every later stored pin, approval and scorecard keys on these digests.
     #[test]
     fn a_pin_addresses_its_case_and_the_requirements_it_states() {
         let mut store = InMemoryStore::new();

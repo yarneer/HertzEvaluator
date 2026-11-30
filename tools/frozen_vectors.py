@@ -119,19 +119,15 @@ class Suite(NamedTuple):
 
 
 def digest(source):
-    """The 32 bytes that the documented encoding of `source` hashes to."""
     return hashlib.sha256(source.documented_bytes()).digest()
 
 
 def address(source):
-    """The display form of `source`: `<kind>-v1-sha256:` and the lowercase hex digest."""
     kind = type(source).__name__.lower()
     return f"{kind}-v1-sha256:{digest(source).hex()}"
 
 
 class Row(NamedTuple):
-    """One vector: its name, the input that derives it, and the files that must hold it."""
-
     name: str
     source: Union[Case, Pin, Run, Suite]
     files: Sequence[str]
@@ -258,7 +254,6 @@ class Place(NamedTuple):
 
 
 def places(relative):
-    """Every address text in the file at `relative`, or `None` when there is no such file."""
     path = ROOT / relative
     if not path.is_file():
         return None
@@ -270,7 +265,6 @@ def places(relative):
 
 
 def covered_files():
-    """Every file under the covered folders, then `README.md`, as paths from the root."""
     files = [
         path.relative_to(ROOT).as_posix()
         for folder in FOLDERS
@@ -281,7 +275,6 @@ def covered_files():
 
 
 def differing_digits(one, two):
-    """How many hex digits of two address texts differ."""
     return sum(a != b for a, b in zip(one[-64:], two[-64:]))
 
 
@@ -295,7 +288,6 @@ def is_altered(digest, text):
 
 
 def why_not_pinned(relative, text, found):
-    """Why the file at `relative`, which holds `found`, does not pin `text`."""
     if found is None:
         return [f"{relative} does not exist, so it cannot hold {text}"]
     kind = text.partition("-")[0]
@@ -312,7 +304,7 @@ def why_not_pinned(relative, text, found):
 
 
 def why_not_covered(place, derived):
-    """Why no row covers the address at `place`, naming the row it comes closest to."""
+    """Why no row covers the address at `place`, naming each row whose address differs from it in at most four hex digits."""
     details = ["no row derives it, and EXCEPTIONS does not name it"]
     for row, text in derived:
         if text.startswith(place.kind + "-v1-sha256:") and is_altered(place.digest, text):
@@ -404,7 +396,7 @@ def main(argv=None):
     parser.add_argument(
         "--check",
         action="store_true",
-        help="also fail unless the tree pins every derived address and covers every address text",
+        help="also fail unless every row derives its address, the tree pins every derived address, and covers every address text",
     )
     args = parser.parse_args(argv)
     if not args.check:

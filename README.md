@@ -288,8 +288,9 @@ cargo run --example register_case         # content addressing, then a forged id
 
 ## CI
 
-`.github/workflows/ci.yml` runs `cargo test`, `cargo fmt --check`, and
-`cargo clippy --all-targets -- -D warnings` on pull requests into `dev`.
+`.github/workflows/ci.yml` runs `python3 tools/frozen_vectors.py --check`,
+`cargo test`, `cargo fmt --check`, and `cargo clippy --all-targets -- -D warnings`
+on pull requests into `dev`.
 
 ## License
 
