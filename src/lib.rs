@@ -507,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_identifier_that_cannot_be_stored_or_printed_safely_is_refused() {
+    fn a_snapshot_identifier_that_is_empty_too_long_or_holds_a_control_character_is_refused() {
         assert_eq!(SnapshotId::new(""), Err(InvalidSnapshot::Empty));
         assert_eq!(
             SnapshotId::new("x".repeat(257)),

@@ -492,7 +492,7 @@ impl Scorecard {
     }
 }
 
-/// A stored scorecard that contradicts the pin it names.
+/// A stored scorecard that contradicts a pin it names, or the set of them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RestoreError {
     SurfaceMismatch { pin: PinId, kind: CheckKind },
