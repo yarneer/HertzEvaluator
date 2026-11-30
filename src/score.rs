@@ -45,6 +45,22 @@ impl RecordedRun {
     pub const fn id(&self) -> RunId {
         self.id
     }
+
+    pub(crate) fn output(&self) -> &str {
+        &self.output
+    }
+
+    pub(crate) fn tools(&self) -> &[String] {
+        &self.tools
+    }
+
+    pub(crate) fn trajectory(&self) -> &[String] {
+        &self.trajectory
+    }
+
+    pub(crate) const fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
 }
 
 /// A version-1, SHA-256 content address for a [`RecordedRun`].
@@ -59,6 +75,10 @@ impl RunId {
     /// Returns the underlying SHA-256 digest.
     pub const fn digest(self) -> [u8; 32] {
         self.0
+    }
+
+    pub(crate) const fn from_digest(digest: [u8; 32]) -> Self {
+        Self(digest)
     }
 
     fn of(output: &str, tools: &[String], trajectory: &[String], elapsed: Duration) -> Self {

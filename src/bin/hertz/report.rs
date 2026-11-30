@@ -530,8 +530,9 @@ A recorded run file is hertz-run-v1. An unknown key is refused:
   elapsed_ms=80
 
 Re-baselining. A recorded run has an address, and the score report prints it
-as the run field. The store does not keep the run yet, so a saved scorecard is
-still not a self-sufficient baseline. After any requirement edit, re-score the
+as the run field. The store keeps the run of every scorecard saved with
+--save. A saved scorecard does not yet name its run, so it is still not a
+self-sufficient baseline. After any requirement edit, re-score the
 baseline's recorded run under the new pins:
 
   hertz score --run baseline.run --save baseline

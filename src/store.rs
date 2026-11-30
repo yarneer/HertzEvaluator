@@ -1,6 +1,6 @@
 use crate::{
     promotion::require_a_stated_requirement, Approval, Case, CaseId, Pin, PinId, PinPromotion,
-    PinnedCase, Scorecard,
+    PinnedCase, RecordedRun, RunId, Scorecard,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -62,6 +62,17 @@ pub trait PinStore: CaseStore {
     }
 }
 
+/// Storage operations for immutable, content-addressed recorded runs.
+pub trait RunStore {
+    /// Records a run and returns its stable content address.
+    ///
+    /// Recording an equal run again returns the same id and stores nothing new.
+    fn record_run(&mut self, run: RecordedRun) -> Result<RunId, StoreError>;
+
+    /// Loads the exact run addressed by `id`.
+    fn load_run(&self, id: &RunId) -> Result<RecordedRun, StoreError>;
+}
+
 /// Storage operations for named deterministic scorecards.
 pub trait ScorecardStore {
     /// Saves or replaces a scorecard under `name`.
@@ -102,6 +113,10 @@ pub enum StoreError {
     HashCollision(CaseId),
     /// Different content unexpectedly produced an occupied pin id.
     PinHashCollision(PinId),
+    /// No run is recorded under this id.
+    RunNotFound(RunId),
+    /// Different content unexpectedly produced an occupied run id.
+    RunHashCollision(RunId),
     /// No scorecard is stored under this name.
     ScorecardNotFound(String),
     /// A filesystem operation failed.
@@ -122,6 +137,8 @@ impl fmt::Display for StoreError {
             }
             Self::HashCollision(id) => write!(formatter, "case id collision: {id}"),
             Self::PinHashCollision(id) => write!(formatter, "pin id collision: {id}"),
+            Self::RunNotFound(id) => write!(formatter, "run not found: {id}"),
+            Self::RunHashCollision(id) => write!(formatter, "run id collision: {id}"),
             Self::ScorecardNotFound(name) => write!(formatter, "scorecard not found: {name}"),
             Self::Io(message) => write!(formatter, "file store I/O error: {message}"),
             Self::InvalidData(message) => write!(formatter, "invalid file store data: {message}"),
@@ -141,6 +158,7 @@ pub struct InMemoryStore {
     pins: HashMap<PinId, Pin>,
     /// At most one approved pin per case. The shape of the type is the rule.
     prod: BTreeMap<CaseId, PinId>,
+    runs: HashMap<RunId, RecordedRun>,
     scorecards: HashMap<String, Scorecard>,
 }
 
@@ -198,6 +216,27 @@ impl PinStore for InMemoryStore {
 
     fn pins(&self) -> Vec<PinId> {
         sorted(self.pins.keys())
+    }
+}
+
+impl RunStore for InMemoryStore {
+    fn record_run(&mut self, run: RecordedRun) -> Result<RunId, StoreError> {
+        let id = run.id();
+        match self.runs.get(&id) {
+            Some(existing) if existing != &run => Err(StoreError::RunHashCollision(id)),
+            Some(_) => Ok(id),
+            None => {
+                self.runs.insert(id, run);
+                Ok(id)
+            }
+        }
+    }
+
+    fn load_run(&self, id: &RunId) -> Result<RecordedRun, StoreError> {
+        self.runs
+            .get(id)
+            .cloned()
+            .ok_or(StoreError::RunNotFound(*id))
     }
 }
 

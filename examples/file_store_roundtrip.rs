@@ -1,6 +1,6 @@
 use hertz_evaluator::{
     compare_scorecards, score_run, Case, CaseStore, FileStore, InMemoryStore, Pin, PinPromotion,
-    PinStore, RecordedRun, ScorecardStore,
+    PinStore, RecordedRun, RunId, RunStore, ScorecardStore,
 };
 use std::{
     fs,
@@ -17,8 +17,9 @@ fn main() -> ExitCode {
         [mode, path] if mode == "--bench-write" => write_store(Path::new(path), 1_000, false),
         [mode, path] if mode == "--bench-read" => read_store(Path::new(path), 1_000, false),
         [mode] if mode == "--bench-1000" => bench_1000(),
+        [mode, path] if mode == "--bench-runs-1000" => bench_runs_1000(Path::new(path)),
         [] => roundtrip(),
-        _ => Err("usage: file_store_roundtrip [--bench-1000]".into()),
+        _ => Err("usage: file_store_roundtrip [--bench-1000] [--bench-runs-1000 DIR]".into()),
     };
 
     match result {
@@ -81,6 +82,33 @@ fn bench_1000() -> Result<(), String> {
     Ok(())
 }
 
+fn bench_runs_1000(path: &Path) -> Result<(), String> {
+    write_store(path, 1_000, false)?;
+    let mut store = FileStore::open(path).map_err(|error| error.to_string())?;
+    for index in 0..1_000 {
+        store
+            .record_run(benchmark_run(index))
+            .map_err(|error| error.to_string())?;
+    }
+    drop(store);
+
+    let mut opens = Vec::new();
+    for _ in 0..5 {
+        let started = Instant::now();
+        drop(FileStore::open(path).map_err(|error| error.to_string())?);
+        opens.push(started.elapsed().as_micros());
+    }
+    opens.sort_unstable();
+    let bytes = fs::metadata(path.join("store.bin"))
+        .map_err(|error| error.to_string())?
+        .len();
+    println!(
+        "store.bin {bytes} bytes; open median {} us; range {} to {} us",
+        opens[2], opens[0], opens[4]
+    );
+    Ok(())
+}
+
 fn run_child(mode: &str, path: &Path) -> Result<String, String> {
     let output = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
         .arg(mode)
@@ -116,7 +144,10 @@ fn write_store(path: &Path, count: usize, record: bool) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
 
     if record {
-        let summary = summary(&store, id, &scorecard)?;
+        let run_id = store
+            .record_run(benchmark_run(0))
+            .map_err(|error| error.to_string())?;
+        let summary = summary(&store, id, &scorecard, run_id)?;
         fs::write(path.join("expected.txt"), &summary).map_err(|error| error.to_string())?;
         print!("{summary}");
     }
@@ -145,7 +176,15 @@ fn read_store(path: &Path, count: usize, print_summary: bool) -> Result<(), Stri
         .load_scorecard("candidate")
         .map_err(|error| error.to_string())?;
     if print_summary {
-        print!("{}", summary(&store, first_id, &scorecard)?);
+        let run = benchmark_run(0);
+        if store
+            .load_run(&run.id())
+            .map_err(|error| error.to_string())?
+            != run
+        {
+            return Err("the stored run differs from the one process 1 scored".into());
+        }
+        print!("{}", summary(&store, first_id, &scorecard, run.id())?);
     }
     Ok(())
 }
@@ -169,21 +208,14 @@ fn score(
     let pinned = store
         .load_pinned(&pin_id)
         .map_err(|error| error.to_string())?;
-    Ok(score_run(
-        &RecordedRun::new(
-            "Recorded run number 0 completed.",
-            ["search", "report"],
-            ["plan", "search", "report", "finish"],
-            Duration::from_millis(80),
-        ),
-        &[pinned],
-    ))
+    Ok(score_run(&benchmark_run(0), &[pinned]))
 }
 
 fn summary(
     store: &(impl PinPromotion + ScorecardStore),
     id: hertz_evaluator::CaseId,
     scorecard: &hertz_evaluator::Scorecard,
+    run_id: RunId,
 ) -> Result<String, String> {
     // `prod` is already ordered by case digest, so there is nothing to sort.
     let prod: Vec<_> = store.prod().iter().map(ToString::to_string).collect();
@@ -191,7 +223,7 @@ fn summary(
         .load_scorecard("candidate")
         .map_err(|error| error.to_string())?;
     Ok(format!(
-        "case_id={id}\nprod={}\ncomparison={}\n",
+        "case_id={id}\nrun_id={run_id}\nprod={}\ncomparison={}\n",
         prod.join(","),
         compare_scorecards(scorecard, Some(&persisted))
     ))
@@ -201,6 +233,15 @@ fn benchmark_case(index: usize) -> Case {
     Case::new(
         format!("Evaluate distinct recorded run {index}."),
         [format!("Recorded run number {index} completed.")],
+    )
+}
+
+fn benchmark_run(index: usize) -> RecordedRun {
+    RecordedRun::new(
+        format!("Recorded run number {index} completed."),
+        ["search", "report"],
+        ["plan", "search", "report", "finish"],
+        Duration::from_millis(80),
     )
 }
 

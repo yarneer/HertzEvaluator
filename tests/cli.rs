@@ -350,8 +350,6 @@ fn editing_a_requirement_exits_two_and_re_scoring_the_recorded_run_repairs_it() 
         compared.stderr
     );
 
-    // The documented repair: re-score the baseline's recorded run under the new
-    // pin. The store does not keep the run yet, so this is the only one.
     harness.hertz(&["score", "--run", path(&run), "--save", "baseline"]);
     let repaired = harness.hertz(&[
         "compare",

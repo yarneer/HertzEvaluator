@@ -127,12 +127,13 @@
 //! # Re-baselining
 //!
 //! A recorded run has a [`RunId`], and the `score` report prints it. The store
-//! does not keep the run yet, so a named scorecard is still not a
-//! self-sufficient baseline. After any requirement edit, the one repair for an
-//! incomparable pair is to re-score the baseline's recorded run under the new
-//! pins, which means a harness still has to keep the recorded run bytes and not
-//! only the scorecard. `hertz score --run baseline.run --save baseline` is the
-//! supported path.
+//! keeps the run of every scorecard saved with `--save`, through
+//! [`RunStore::record_run`]. A saved scorecard does not yet name its run, so it
+//! is still not a self-sufficient baseline. After any requirement edit, the one
+//! repair for an incomparable pair is to re-score the baseline's recorded run
+//! under the new pins, which means a harness still has to keep the recorded run
+//! bytes and not only the scorecard. `hertz score --run baseline.run --save
+//! baseline` is the supported path.
 
 mod case;
 mod compare;
@@ -152,15 +153,15 @@ pub use promotion::{Approval, PinPromotion};
 pub use score::{
     score_run, CaseScore, CheckKind, CheckOutcome, CheckResult, RecordedRun, RunId, Scorecard,
 };
-pub use store::{CaseStore, InMemoryStore, PinStore, ScorecardStore, StoreError};
+pub use store::{CaseStore, InMemoryStore, PinStore, RunStore, ScorecardStore, StoreError};
 
 #[cfg(test)]
 mod tests {
     use super::{
         compare_scorecards, score_run, Approval, Case, CaseId, CaseStore, CheckKind, CheckOutcome,
         ComparisonOutcome, FileStore, InMemoryStore, Incomparability, ParseIdError, Pin, PinId,
-        PinPromotion, PinStore, PinnedCase, RecordedRun, RunId, Scorecard, ScorecardStore,
-        StoreError,
+        PinPromotion, PinStore, PinnedCase, RecordedRun, RunId, RunStore, Scorecard,
+        ScorecardStore, StoreError,
     };
     use std::{
         fs,
@@ -1301,6 +1302,185 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
+    #[test]
+    fn a_recorded_run_loads_by_its_address_and_survives_a_reopen() {
+        let path = temp_store("recorded-run");
+        let recorded = {
+            let mut store = FileStore::open(&path).unwrap();
+            store.record_run(passing_run()).unwrap()
+        };
+
+        let reopened = FileStore::open(&path).unwrap();
+        assert_eq!(reopened.load_run(&recorded), Ok(passing_run()));
+        drop(reopened);
+
+        let mut memory = InMemoryStore::new();
+        let recorded = memory.record_run(passing_run()).unwrap();
+        assert_eq!(memory.load_run(&recorded), Ok(passing_run()));
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn recording_the_same_run_again_appends_nothing() {
+        let path = temp_store("idempotent-run");
+        let file = path.join("store.bin");
+        let mut store = FileStore::open(&path).unwrap();
+        let first = store.record_run(passing_run()).unwrap();
+        let after_first = fs::metadata(&file).unwrap().len();
+        assert_eq!(store.record_run(passing_run()).unwrap(), first);
+        assert_eq!(
+            fs::metadata(&file).unwrap().len(),
+            after_first,
+            "a repeat appended to the log"
+        );
+        drop(store);
+
+        let mut reopened = FileStore::open(&path).unwrap();
+        assert_eq!(reopened.record_run(passing_run()).unwrap(), first);
+        assert_eq!(
+            fs::metadata(&file).unwrap().len(),
+            after_first,
+            "a repeat after a reopen appended to the log"
+        );
+
+        drop(reopened);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn a_run_the_store_does_not_hold_is_explicitly_not_found() {
+        let missing = RunId::from_digest([0; 32]);
+
+        let memory = InMemoryStore::new();
+        assert_eq!(
+            memory.load_run(&missing),
+            Err(StoreError::RunNotFound(missing))
+        );
+
+        let path = temp_store("missing-run");
+        let store = FileStore::open(&path).unwrap();
+        assert_eq!(
+            store.load_run(&missing),
+            Err(StoreError::RunNotFound(missing))
+        );
+
+        drop(store);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn an_edited_output_breaks_its_stored_run_address() {
+        let path = temp_store("tampered-run");
+        {
+            let mut store = FileStore::open(&path).unwrap();
+            store.record_run(passing_run()).unwrap();
+        }
+
+        let file = path.join("store.bin");
+        let mut bytes = fs::read(&file).unwrap();
+        let at = bytes
+            .windows(7)
+            .position(|window| window == b"passed.")
+            .expect("the stored run did not contain its output");
+        bytes[at] = b'P';
+        fs::write(&file, &bytes).unwrap();
+
+        match FileStore::open(&path) {
+            Err(StoreError::InvalidData(message)) => {
+                assert!(message.contains("run id"), "{message}");
+            }
+            other => panic!("expected invalid stored data, got {other:?}"),
+        }
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn a_stored_run_with_nanoseconds_out_of_range_is_refused() {
+        let path = temp_store("out-of-range-run");
+        {
+            let mut store = FileStore::open(&path).unwrap();
+            store.record_run(passing_run()).unwrap();
+        }
+
+        let file = path.join("store.bin");
+        let mut bytes = fs::read(&file).unwrap();
+        let nanoseconds = bytes.len() - 4;
+        bytes[nanoseconds..].copy_from_slice(&[0xff; 4]);
+        fs::write(&file, &bytes).unwrap();
+
+        match FileStore::open(&path) {
+            Err(StoreError::InvalidData(message)) => {
+                assert!(
+                    message.contains("elapsed time nanoseconds out of range"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected invalid stored data, got {other:?}"),
+        }
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn a_stored_run_without_an_elapsed_time_is_refused() {
+        let path = temp_store("run-without-elapsed");
+        {
+            let mut store = FileStore::open(&path).unwrap();
+            store.record_run(passing_run()).unwrap();
+        }
+
+        let file = path.join("store.bin");
+        let mut bytes = fs::read(&file).unwrap();
+        let tag = bytes.len() - 13;
+        assert_eq!(bytes[tag], 1, "the last 13 bytes are not an elapsed time");
+        bytes[tag] = 0;
+        fs::write(&file, &bytes).unwrap();
+
+        match FileStore::open(&path) {
+            Err(StoreError::InvalidData(message)) => {
+                assert!(
+                    message.contains("stored run has no elapsed time"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected invalid stored data, got {other:?}"),
+        }
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn a_stored_pin_with_nanoseconds_out_of_range_keeps_its_message() {
+        let path = temp_store("out-of-range-pin");
+        {
+            let mut store = FileStore::open(&path).unwrap();
+            pin_case(
+                &mut store,
+                case(),
+                ["search"],
+                NO_REQUIREMENT,
+                Some(Duration::from_millis(100)),
+            );
+        }
+
+        let file = path.join("store.bin");
+        let mut bytes = fs::read(&file).unwrap();
+        let nanoseconds = bytes.len() - 4;
+        bytes[nanoseconds..].copy_from_slice(&[0xff; 4]);
+        fs::write(&file, &bytes).unwrap();
+
+        match FileStore::open(&path) {
+            Err(StoreError::InvalidData(message)) => {
+                assert_eq!(message, "latency ceiling nanoseconds out of range");
+            }
+            other => panic!("expected invalid stored data, got {other:?}"),
+        }
+
+        fs::remove_dir_all(path).unwrap();
+    }
+
     /// Registered ids are listable, in an order that does not move.
     ///
     /// Without this a consumer re-registers a byte-identical case to recover
@@ -1473,9 +1653,9 @@ mod tests {
         ))
     }
 
-    fn exercise_store<S>(store: &mut S) -> (PinId, PinId, Scorecard)
+    fn exercise_store<S>(store: &mut S) -> (PinId, PinId, Scorecard, RunId)
     where
-        S: PinPromotion + ScorecardStore,
+        S: PinPromotion + ScorecardStore + RunStore,
     {
         let approved = pin_case(
             store,
@@ -1497,13 +1677,15 @@ mod tests {
         );
         let scorecard = score_run(&passing_run(), std::slice::from_ref(&approved));
         store.save_scorecard("candidate", &scorecard).unwrap();
-        (approved.pin_id(), unapproved.pin_id(), scorecard)
+        let recorded = store.record_run(passing_run()).unwrap();
+        assert_eq!(store.load_run(&recorded), Ok(passing_run()));
+        (approved.pin_id(), unapproved.pin_id(), scorecard, recorded)
     }
 
     #[test]
     fn file_store_survives_a_new_instance() {
         let path = temp_store("reopen");
-        let (approved, unapproved, expected_scorecard) = {
+        let (approved, unapproved, expected_scorecard, recorded) = {
             let mut store = FileStore::open(&path).unwrap();
             exercise_store(&mut store)
         };
@@ -1518,6 +1700,7 @@ mod tests {
             compare_scorecards(&loaded, Some(&expected_scorecard)),
             compare_scorecards(&expected_scorecard, Some(&expected_scorecard))
         );
+        assert_eq!(store.load_run(&recorded), Ok(passing_run()));
 
         drop(store);
         fs::remove_dir_all(path).unwrap();
@@ -1537,6 +1720,10 @@ mod tests {
         assert_eq!(
             memory.load_pinned(&memory_result.0),
             file.load_pinned(&file_result.0)
+        );
+        assert_eq!(
+            memory.load_run(&memory_result.3),
+            file.load_run(&file_result.3)
         );
         assert_eq!(
             memory.prod_suite().unwrap(),

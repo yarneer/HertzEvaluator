@@ -3,7 +3,7 @@ use crate::{
     promotion::require_a_stated_requirement,
     store::sorted,
     Approval, Case, CaseId, CaseStore, CheckOutcome, Pin, PinId, PinPromotion, PinStore,
-    PinnedCase, Scorecard, ScorecardStore, StoreError,
+    PinnedCase, RecordedRun, RunId, RunStore, Scorecard, ScorecardStore, StoreError,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -21,8 +21,9 @@ const APPROVE: u8 = 2;
 const DEMOTE: u8 = 3;
 const SCORECARD: u8 = 4;
 const PIN: u8 = 5;
+const RUN: u8 = 6;
 
-/// A durable case, pin, promotion, and scorecard store backed by one
+/// A durable case, pin, run, promotion, and scorecard store backed by one
 /// append-only file.
 ///
 /// Every integer is big-endian and every string is a `u64` byte length followed
@@ -34,6 +35,11 @@ const PIN: u8 = 5;
 ///   nanoseconds as a `u32`. Replay recomputes the pin's address from its
 ///   content and refuses a mismatch, and refuses a pin whose case has not been
 ///   replayed, so a stored pin can neither dangle nor lie about its id.
+/// - `RUN` holds `id[32] output tools trajectory elapsed`, where `elapsed` is
+///   always `1` followed by whole seconds as a `u64` and sub-second nanoseconds
+///   as a `u32`, the bytes `PIN` writes for a ceiling that is present. Replay
+///   rebuilds the run and refuses a stored id that differs from the address the
+///   content hashes to.
 /// - `APPROVE` and `DEMOTE` hold `pin[32]`. Replay resolves the pin to its
 ///   case, so `prod` holds one pin per case and an approval cannot name a case
 ///   whose requirements were never recorded.
@@ -42,6 +48,11 @@ const PIN: u8 = 5;
 ///   not evaluated, `1` passed, `2` failed. The record carries no check
 ///   category, because position in that one list is the category, and no case
 ///   id, because the case is the one its pin names.
+///
+/// `RUN` was added without a new format version. A file written before it holds
+/// no tag `6`, so it replays as before. A binary from before it refuses that
+/// tag as an unknown record type and misreads nothing, because the tag is read
+/// before any byte of the record.
 ///
 /// Version 2 is refused rather than migrated: its scorecards carried no pin, so
 /// there is no honest pin to give them. Version 1 is refused for the older
@@ -76,6 +87,7 @@ pub struct FileStore {
     cases: HashMap<CaseId, Case>,
     pins: HashMap<PinId, Pin>,
     prod: BTreeMap<CaseId, PinId>,
+    runs: HashMap<RunId, RecordedRun>,
     scorecards: HashMap<String, Scorecard>,
 }
 
@@ -118,6 +130,7 @@ impl FileStore {
             cases: HashMap::new(),
             pins: HashMap::new(),
             prod: BTreeMap::new(),
+            runs: HashMap::new(),
             scorecards: HashMap::new(),
         };
         while !reader.is_empty() {
@@ -167,7 +180,7 @@ impl FileStore {
                 let case = reader.id()?;
                 let tools = reader.strings()?;
                 let trajectory = reader.strings()?;
-                let ceiling = reader.ceiling()?;
+                let ceiling = reader.duration("latency ceiling")?;
                 if !self.cases.contains_key(&case) {
                     return Err(invalid("stored pin references an unknown case"));
                 }
@@ -182,6 +195,28 @@ impl FileStore {
                     Some(_) => {}
                     None => {
                         self.pins.insert(id, pin);
+                    }
+                }
+            }
+            RUN => {
+                let id = reader.run_id()?;
+                let output = reader.string()?;
+                let tools = reader.strings()?;
+                let trajectory = reader.strings()?;
+                let elapsed = reader
+                    .duration("elapsed time")?
+                    .ok_or_else(|| invalid("stored run has no elapsed time"))?;
+                let run = RecordedRun::new(output, tools, trajectory, elapsed);
+                if run.id() != id {
+                    return Err(invalid("stored run id does not match its content"));
+                }
+                match self.runs.get(&id) {
+                    Some(existing) if existing != &run => {
+                        return Err(StoreError::RunHashCollision(id));
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.runs.insert(id, run);
                     }
                 }
             }
@@ -332,6 +367,34 @@ impl PinStore for FileStore {
 
     fn pins(&self) -> Vec<PinId> {
         sorted(self.pins.keys())
+    }
+}
+
+impl RunStore for FileStore {
+    fn record_run(&mut self, run: RecordedRun) -> Result<RunId, StoreError> {
+        let id = run.id();
+        match self.runs.get(&id) {
+            Some(existing) if existing != &run => return Err(StoreError::RunHashCollision(id)),
+            Some(_) => return Ok(id),
+            None => {}
+        }
+
+        let mut record = vec![RUN];
+        record.extend_from_slice(&id.digest());
+        put_string(&mut record, run.output());
+        put_strings(&mut record, run.tools());
+        put_strings(&mut record, run.trajectory());
+        put_duration(&mut record, Some(run.elapsed()));
+        self.append(&record)?;
+        self.runs.insert(id, run);
+        Ok(id)
+    }
+
+    fn load_run(&self, id: &RunId) -> Result<RecordedRun, StoreError> {
+        self.runs
+            .get(id)
+            .cloned()
+            .ok_or(StoreError::RunNotFound(*id))
     }
 }
 
@@ -508,6 +571,14 @@ impl<'a> Reader<'a> {
         ))
     }
 
+    fn run_id(&mut self) -> Result<RunId, StoreError> {
+        Ok(RunId::from_digest(
+            self.take(32)?
+                .try_into()
+                .map_err(|_| invalid("invalid run id"))?,
+        ))
+    }
+
     fn strings(&mut self) -> Result<Vec<String>, StoreError> {
         let count = self.count(8)?;
         let mut values = Vec::with_capacity(count);
@@ -517,7 +588,7 @@ impl<'a> Reader<'a> {
         Ok(values)
     }
 
-    fn ceiling(&mut self) -> Result<Option<Duration>, StoreError> {
+    fn duration(&mut self, field: &'static str) -> Result<Option<Duration>, StoreError> {
         match self.byte()? {
             0 => Ok(None),
             1 => {
@@ -525,13 +596,13 @@ impl<'a> Reader<'a> {
                 let nanoseconds = u32::from_be_bytes(
                     self.take(4)?
                         .try_into()
-                        .map_err(|_| invalid("invalid latency ceiling"))?,
+                        .map_err(|_| invalid(format!("invalid {field}")))?,
                 );
                 parse_duration(seconds, nanoseconds)
                     .map(Some)
-                    .ok_or_else(|| invalid("latency ceiling nanoseconds out of range"))
+                    .ok_or_else(|| invalid(format!("{field} nanoseconds out of range")))
             }
-            _ => Err(invalid("unknown latency ceiling tag")),
+            _ => Err(invalid(format!("unknown {field} tag"))),
         }
     }
 
