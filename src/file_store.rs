@@ -277,13 +277,10 @@ impl FileStore {
                     }
                     rows.push((self.load_pinned(&pin)?, outcomes));
                 }
-                if !self.runs.contains_key(&run) {
+                let Some(recorded) = self.runs.get(&run) else {
                     return Err(invalid("stored scorecard names an unknown run"));
-                }
-                if suite != SuiteId::of(rows.iter().map(|(pinned, _)| pinned.pin_id())) {
-                    return Err(invalid("stored scorecard suite id does not match its pins"));
-                }
-                let scorecard = Scorecard::restore(run, suite, snapshot, rows)
+                };
+                let scorecard = Scorecard::restore(recorded, suite, snapshot, rows)
                     .map_err(|error| invalid(error.to_string()))?;
                 self.scorecards.insert(name, scorecard);
             }

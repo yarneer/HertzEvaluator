@@ -453,15 +453,16 @@ impl Scorecard {
     /// order. A row that disagrees with [`PinnedCase::evaluates`] about whether
     /// a check was evaluated is refused, which is what lets a comparison trust
     /// the [`PinId`] alone.
-    ///
-    /// `run`, `suite` and `snapshot` are not checked here. The replay that
-    /// hands them in has checked them against the store.
     pub(crate) fn restore(
-        run: RunId,
-        suite: SuiteId,
+        run: &RecordedRun,
+        stored_suite: SuiteId,
         snapshot: Option<SnapshotId>,
         rows: Vec<(PinnedCase, [CheckOutcome; 4])>,
     ) -> Result<Self, RestoreError> {
+        let suite = SuiteId::of(rows.iter().map(|(pinned, _)| pinned.pin_id()));
+        if suite != stored_suite {
+            return Err(RestoreError::SuiteMismatch);
+        }
         let mut cases = Vec::with_capacity(rows.len());
         for (pinned, outcomes) in rows {
             let mut checks = CheckKind::ALL.map(|kind| CheckResult {
@@ -484,7 +485,7 @@ impl Scorecard {
             });
         }
         Ok(Self {
-            run,
+            run: run.id(),
             suite,
             snapshot,
             cases,
@@ -496,6 +497,7 @@ impl Scorecard {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RestoreError {
     SurfaceMismatch { pin: PinId, kind: CheckKind },
+    SuiteMismatch,
 }
 
 impl fmt::Display for RestoreError {
@@ -505,6 +507,9 @@ impl fmt::Display for RestoreError {
                 formatter,
                 "stored scorecard disagrees with {pin} about whether {kind:?} was evaluated"
             ),
+            Self::SuiteMismatch => {
+                formatter.write_str("stored scorecard suite id does not match its pins")
+            }
         }
     }
 }
