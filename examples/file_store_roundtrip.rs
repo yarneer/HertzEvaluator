@@ -223,7 +223,8 @@ fn summary(
         .load_scorecard("candidate")
         .map_err(|error| error.to_string())?;
     Ok(format!(
-        "case_id={id}\nrun_id={run_id}\nprod={}\ncomparison={}\n",
+        "case_id={id}\nrun_id={run_id}\nsuite_id={}\nprod={}\ncomparison={}\n",
+        scorecard.suite_id(),
         prod.join(","),
         compare_scorecards(scorecard, Some(&persisted))
     ))
