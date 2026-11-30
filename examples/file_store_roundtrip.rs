@@ -139,14 +139,14 @@ fn write_store(path: &Path, count: usize, record: bool) -> Result<(), String> {
     }
     let id = first_id.ok_or_else(|| "no cases were written".to_string())?;
     let scorecard = score(&mut store, id)?;
+    let run_id = store
+        .record_run(benchmark_run(0))
+        .map_err(|error| error.to_string())?;
     store
         .save_scorecard("candidate", &scorecard)
         .map_err(|error| error.to_string())?;
 
     if record {
-        let run_id = store
-            .record_run(benchmark_run(0))
-            .map_err(|error| error.to_string())?;
         let summary = summary(&store, id, &scorecard, run_id)?;
         fs::write(path.join("expected.txt"), &summary).map_err(|error| error.to_string())?;
         print!("{summary}");
@@ -208,7 +208,7 @@ fn score(
     let pinned = store
         .load_pinned(&pin_id)
         .map_err(|error| error.to_string())?;
-    Ok(score_run(&benchmark_run(0), &[pinned]))
+    Ok(score_run(&benchmark_run(0), &[pinned], None))
 }
 
 fn summary(
@@ -223,7 +223,8 @@ fn summary(
         .load_scorecard("candidate")
         .map_err(|error| error.to_string())?;
     Ok(format!(
-        "case_id={id}\nrun_id={run_id}\nprod={}\ncomparison={}\n",
+        "case_id={id}\nrun_id={run_id}\nsuite_id={}\nprod={}\ncomparison={}\n",
+        scorecard.suite_id(),
         prod.join(","),
         compare_scorecards(scorecard, Some(&persisted))
     ))

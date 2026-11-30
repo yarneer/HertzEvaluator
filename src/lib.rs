@@ -77,6 +77,35 @@
 //! content cannot exist. This encoding and hash are frozen for version 1; any
 //! future change must use a new `RunId` version.
 //!
+//! # Suite identity encoding
+//!
+//! [`SuiteId`] version 1 is SHA-256 over this canonical byte sequence:
+//!
+//! 1. the ASCII bytes `hertz-evaluator.suite.v1`, followed by one zero byte;
+//! 2. the number of distinct pins in the suite as an unsigned 64-bit
+//!    big-endian integer; and
+//! 3. the 32-byte [`PinId`] digests of those pins, each listed once and sorted
+//!    by their bytes.
+//!
+//! A pin the suite lists twice counts once, and the order the pins come in does
+//! not enter the hash, so a suite assembled in two orders has one `SuiteId`.
+//! The display form is `suite-v1-sha256:` followed by the lowercase hexadecimal
+//! digest, and `FromStr` is the only public way to build a `SuiteId` from text,
+//! so a `pin-v1-sha256:` text fails as a [`ParseIdError::WrongPrefix`] instead
+//! of naming a suite. This encoding and hash are frozen for version 1; any
+//! future change must use a new `SuiteId` version.
+//!
+//! # Snapshot identifiers
+//!
+//! A [`SnapshotId`] names the snapshot that produced a run. The caller supplies
+//! it, and the evaluator records it and never interprets it. The evaluator never
+//! runs an agent, so it cannot verify what produced a run, and the correctness
+//! of a snapshot identifier is the caller's responsibility.
+//!
+//! [`SnapshotId::new`] refuses an empty text, a text longer than 256 bytes, and
+//! a text holding a control character, which is a character for which
+//! `char::is_control` is true. The text is stored exactly as supplied.
+//!
 //! # What is approved
 //!
 //! A [`Pin`] is the standard a case is held to: the tool, trajectory and
@@ -116,7 +145,8 @@
 //! Otherwise there is no direction to read. This is what keeps a withdrawn
 //! requirement, which lowers the count without the run changing a byte, from
 //! reading as a regression, a newly stated one from reading as an improvement,
-//! and a tightened one from reading as either.
+//! and a tightened one from reading as either. The [`SuiteId`] a scorecard
+//! carries does not decide comparability. Only the case and pin pairs do.
 //!
 //! A delta is not a verdict on the candidate. A candidate that fails exactly
 //! what the baseline failed is [`ComparisonOutcome::Unchanged`], which is the
@@ -126,14 +156,15 @@
 //!
 //! # Re-baselining
 //!
-//! A recorded run has a [`RunId`], and the `score` report prints it. The store
-//! keeps the run of every scorecard saved with `--save`, through
-//! [`RunStore::record_run`]. A saved scorecard does not yet name its run, so it
-//! is still not a self-sufficient baseline. After any requirement edit, the one
-//! repair for an incomparable pair is to re-score the baseline's recorded run
-//! under the new pins, which means a harness still has to keep the recorded run
-//! bytes and not only the scorecard. `hertz score --run baseline.run --save
-//! baseline` is the supported path.
+//! A recorded run has a [`RunId`], and the `score` report prints it. A saved
+//! scorecard names its run, its [`SuiteId`] and any [`SnapshotId`] it was
+//! given. The store keeps that run through [`RunStore`], because
+//! [`ScorecardStore::save_scorecard`] refuses a scorecard whose run it does not
+//! hold. After any requirement edit, the one repair for an incomparable pair is
+//! to re-score the baseline's recorded run under the new pins. The command line
+//! still reads a recorded run from a file, so a harness that re-scores from the
+//! command line still keeps those bytes. `hertz score --run baseline.run --save
+//! baseline` stays the supported path.
 
 mod case;
 mod compare;
@@ -151,7 +182,8 @@ pub use file_store::FileStore;
 pub use pin::{Pin, PinId, PinnedCase};
 pub use promotion::{Approval, PinPromotion};
 pub use score::{
-    score_run, CaseScore, CheckKind, CheckOutcome, CheckResult, RecordedRun, RunId, Scorecard,
+    score_run, CaseScore, CheckKind, CheckOutcome, CheckResult, InvalidSnapshot, RecordedRun,
+    RunId, Scorecard, SnapshotId, SuiteId,
 };
 pub use store::{CaseStore, InMemoryStore, PinStore, RunStore, ScorecardStore, StoreError};
 
@@ -159,9 +191,9 @@ pub use store::{CaseStore, InMemoryStore, PinStore, RunStore, ScorecardStore, St
 mod tests {
     use super::{
         compare_scorecards, score_run, Approval, Case, CaseId, CaseStore, CheckKind, CheckOutcome,
-        ComparisonOutcome, FileStore, InMemoryStore, Incomparability, ParseIdError, Pin, PinId,
-        PinPromotion, PinStore, PinnedCase, RecordedRun, RunId, RunStore, Scorecard,
-        ScorecardStore, StoreError,
+        ComparisonOutcome, FileStore, InMemoryStore, Incomparability, InvalidSnapshot,
+        ParseIdError, Pin, PinId, PinPromotion, PinStore, PinnedCase, RecordedRun, RunId, RunStore,
+        Scorecard, ScorecardStore, SnapshotId, StoreError, SuiteId,
     };
     use std::{
         fs,
@@ -377,6 +409,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_suite_id_round_trips_its_text_and_a_run_id_text_is_refused() {
+        let suite =
+            SuiteId::of([PinId::from_digest([7; 32]), PinId::from_digest([9; 32])].into_iter());
+
+        assert_eq!(suite.to_string().parse(), Ok(suite));
+        assert_eq!(
+            "run-v1-sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .parse::<SuiteId>(),
+            Err(ParseIdError::WrongPrefix {
+                expected: "suite-v1-sha256:"
+            })
+        );
+    }
+
     /// A permuted tool list judges a run identically but is a different pin.
     ///
     /// Deliberate, and documented in the crate root: the lists are hashed as
@@ -421,6 +468,67 @@ mod tests {
                 .parse::<PinId>(),
             Err(ParseIdError::BadDigest)
         );
+    }
+
+    /// The `suite-v1` digests here were computed from the byte sequence the
+    /// crate root documents, independently of this implementation.
+    #[test]
+    fn a_suite_addresses_the_set_of_pins_it_holds() {
+        let mut store = InMemoryStore::new();
+        let case_id = store.register(case()).unwrap();
+        let stated = store
+            .register_pin(Pin::new(
+                case_id,
+                ["search", "report"],
+                ["plan", "search", "report"],
+                Some(Duration::from_millis(100)),
+            ))
+            .unwrap();
+        let nothing = store
+            .register_pin(Pin::new(case_id, NO_REQUIREMENT, NO_REQUIREMENT, None))
+            .unwrap();
+        let suite = |pins: &[PinId]| SuiteId::of(pins.iter().copied());
+
+        assert_eq!(
+            suite(&[stated]).to_string(),
+            "suite-v1-sha256:edf016b2f93fddf984a15c83be2bb1e9f9f1830275f1fb8f8c6f5623c26c18fc"
+        );
+        for pins in [[stated, nothing], [nothing, stated]] {
+            assert_eq!(
+                suite(&pins).to_string(),
+                "suite-v1-sha256:a9278cd0dc97f38477dc13f93d4029e98885fe83fd8010775f47e66687a4d823"
+            );
+        }
+        assert_eq!(suite(&[stated, stated]), suite(&[stated]));
+        assert_eq!(
+            suite(&[]).to_string(),
+            "suite-v1-sha256:5554f4b1535c7f42533ae3c2f0d76f1a97e5a195bea3fba6e771de086cdf6ec6"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_identifier_that_is_empty_too_long_or_holds_a_control_character_is_refused() {
+        assert_eq!(SnapshotId::new(""), Err(InvalidSnapshot::Empty));
+        assert_eq!(
+            SnapshotId::new("x".repeat(257)),
+            Err(InvalidSnapshot::TooLong(257))
+        );
+        assert_eq!(
+            SnapshotId::new(format!("{}é", "x".repeat(255))),
+            Err(InvalidSnapshot::TooLong(257))
+        );
+        assert_eq!(SnapshotId::new("0.1.0\n"), Err(InvalidSnapshot::Control(5)));
+        assert_eq!(
+            SnapshotId::new("0.1.0\u{7f}"),
+            Err(InvalidSnapshot::Control(5))
+        );
+
+        let longest = format!(" 0.1.0 {}", "x".repeat(249));
+        assert_eq!(longest.len(), 256);
+        let snapshot = SnapshotId::new(longest.clone()).unwrap();
+
+        assert_eq!(snapshot.as_str(), longest);
+        assert_eq!(snapshot.to_string(), longest);
     }
 
     #[test]
@@ -575,9 +683,9 @@ mod tests {
             .unwrap();
 
         store.approve(&strict).unwrap();
-        let under_strict = score_run(&passing_run(), &store.prod_suite().unwrap());
+        let under_strict = score_run(&passing_run(), &store.prod_suite().unwrap(), None);
         store.approve(&lenient).unwrap();
-        let under_lenient = score_run(&passing_run(), &store.prod_suite().unwrap());
+        let under_lenient = score_run(&passing_run(), &store.prod_suite().unwrap(), None);
 
         assert_eq!(under_strict.cases().len(), 1);
         assert_eq!(under_strict.cases()[0].pin_id(), strict);
@@ -597,6 +705,16 @@ mod tests {
         pin_case(
             store,
             deployment_case(),
+            ["search", "report"],
+            ["plan", "search", "report"],
+            Some(Duration::from_millis(100)),
+        )
+    }
+
+    fn stated_pin<S: PinStore>(store: &mut S) -> PinnedCase {
+        pin_case(
+            store,
+            case(),
             ["search", "report"],
             ["plan", "search", "report"],
             Some(Duration::from_millis(100)),
@@ -628,6 +746,7 @@ mod tests {
                 Duration::from_millis(80),
             ),
             &[pinned],
+            None,
         )
     }
 
@@ -674,7 +793,7 @@ mod tests {
     #[test]
     fn deterministic_checks_pass_through_public_api() {
         let (_, _, pinned) = scoring_case();
-        let scorecard = score_run(&passing_run(), &[pinned]);
+        let scorecard = score_run(&passing_run(), &[pinned], None);
 
         assert!(scorecard.passed());
         assert_eq!(scorecard.cases()[0].checks().len(), 4);
@@ -682,6 +801,64 @@ mod tests {
             .checks()
             .iter()
             .all(|check| check.passed()));
+    }
+
+    #[test]
+    fn a_scorecard_names_the_run_suite_and_snapshot_it_was_given() {
+        let run = passing_run();
+        let mut store = InMemoryStore::new();
+        let pinned = stated_pin(&mut store);
+        let snapshot = SnapshotId::new("0.1.0").unwrap();
+
+        let unnamed = score_run(&run, std::slice::from_ref(&pinned), None);
+        let named = score_run(&run, std::slice::from_ref(&pinned), Some(snapshot.clone()));
+
+        assert_eq!(unnamed.run_id(), run.id());
+        assert_eq!(named.run_id(), run.id());
+        assert_eq!(named.suite_id(), unnamed.suite_id());
+        assert_eq!(unnamed.snapshot(), None);
+        assert_eq!(named.snapshot(), Some(&snapshot));
+    }
+
+    /// The expected address was derived from the documented bytes the same way
+    /// as in `a_suite_addresses_the_set_of_pins_it_holds`.
+    #[test]
+    fn a_suite_address_does_not_depend_on_the_order_its_pins_were_approved_in() {
+        fn suite_address(deployment_first: bool) -> SuiteId {
+            let mut store = InMemoryStore::new();
+            let mut order = [
+                stated_pin(&mut store).pin_id(),
+                deployment_pin(&mut store).pin_id(),
+            ];
+            if deployment_first {
+                order.reverse();
+            }
+            for pin in order {
+                store.approve(&pin).unwrap();
+            }
+            score_run(&passing_run(), &store.prod_suite().unwrap(), None).suite_id()
+        }
+
+        assert_eq!(suite_address(true), suite_address(false));
+        assert_eq!(
+            suite_address(false).to_string(),
+            "suite-v1-sha256:8c20b3e53aca08dbe7682d6ed8b765e9e942dfe0706c8485ab067c3b46aec8d4"
+        );
+    }
+
+    #[test]
+    fn one_suite_address_does_not_make_two_scorecards_comparable() {
+        let mut store = InMemoryStore::new();
+        let pinned = stated_pin(&mut store);
+        let run = passing_run();
+        let listed_twice = score_run(&run, &[pinned.clone(), pinned.clone()], None);
+        let listed_once = score_run(&run, &[pinned], None);
+
+        assert_eq!(listed_twice.suite_id(), listed_once.suite_id());
+        assert_eq!(
+            compare_scorecards(&listed_twice, Some(&listed_once)).outcome(),
+            ComparisonOutcome::Incomparable(Incomparability::CaseSetDiffers)
+        );
     }
 
     #[test]
@@ -727,7 +904,7 @@ mod tests {
         ];
 
         for (expected_failure, run) in runs {
-            let scorecard = score_run(&run, std::slice::from_ref(&pinned));
+            let scorecard = score_run(&run, std::slice::from_ref(&pinned), None);
             let failed: Vec<_> = scorecard.cases()[0]
                 .checks()
                 .iter()
@@ -761,7 +938,7 @@ mod tests {
             Duration::from_millis(80),
         );
 
-        let scorecard = score_run(&run, &[pinned]);
+        let scorecard = score_run(&run, &[pinned], None);
 
         let outcomes: Vec<_> = scorecard.cases()[0]
             .checks()
@@ -791,7 +968,7 @@ mod tests {
         );
         let pinned = pin_case(&mut store, case, NO_REQUIREMENT, NO_REQUIREMENT, None);
 
-        let scorecard = score_run(&passing_run(), &[pinned]);
+        let scorecard = score_run(&passing_run(), &[pinned], None);
 
         assert!(scorecard.cases()[0]
             .checks()
@@ -826,8 +1003,8 @@ mod tests {
             NO_REQUIREMENT,
             Duration::from_millis(500),
         );
-        let baseline = score_run(&run, &[unconstrained]);
-        let candidate = score_run(&run, &[constrained]);
+        let baseline = score_run(&run, &[unconstrained], None);
+        let candidate = score_run(&run, &[constrained], None);
 
         assert_eq!(
             baseline.cases()[0].checks()[3].outcome(),
@@ -870,8 +1047,8 @@ mod tests {
             ["plan", "search", "report", "finish"],
             Duration::from_millis(80),
         );
-        let baseline = score_run(&run, &[stated]);
-        let candidate = score_run(&run, &[withdrawn]);
+        let baseline = score_run(&run, &[stated], None);
+        let candidate = score_run(&run, &[withdrawn], None);
 
         assert_eq!(
             baseline.cases()[0].checks()[3].outcome(),
@@ -918,8 +1095,8 @@ mod tests {
             Duration::from_millis(80),
         );
 
-        let baseline = score_run(&run, &[lenient]);
-        let candidate = score_run(&run, &[stricter]);
+        let baseline = score_run(&run, &[lenient], None);
+        let candidate = score_run(&run, &[stricter], None);
 
         assert_eq!(baseline.evaluated_checks(), 2);
         assert_eq!(baseline.passed_checks(), 2);
@@ -964,6 +1141,7 @@ mod tests {
                 Duration::from_millis(80),
             ),
             std::slice::from_ref(&pinned),
+            None,
         );
         let candidate = score_run(
             &RecordedRun::new(
@@ -973,6 +1151,7 @@ mod tests {
                 Duration::from_millis(80),
             ),
             std::slice::from_ref(&pinned),
+            None,
         );
 
         let report = compare_scorecards(&candidate, Some(&baseline));
@@ -988,7 +1167,7 @@ mod tests {
     /// A comparison that judged nothing says so in its own counts.
     #[test]
     fn a_comparison_of_empty_scorecards_reports_no_evaluated_checks() {
-        let empty = score_run(&passing_run(), &[]);
+        let empty = score_run(&passing_run(), &[], None);
 
         let report = compare_scorecards(&empty, Some(&empty));
 
@@ -1017,8 +1196,8 @@ mod tests {
         );
         let covered = pin_case(&mut store, covered, ["search"], NO_REQUIREMENT, None);
         let other = pin_case(&mut store, other, ["report"], NO_REQUIREMENT, None);
-        let candidate = score_run(&run, &[covered]);
-        let baseline = score_run(&run, &[other]);
+        let candidate = score_run(&run, &[covered], None);
+        let baseline = score_run(&run, &[other], None);
 
         assert_ne!(
             candidate.cases()[0].case_id(),
@@ -1041,7 +1220,7 @@ mod tests {
     #[test]
     fn fewer_passes_on_the_same_evaluated_checks_is_still_a_regression() {
         let (_, _, pinned) = scoring_case();
-        let baseline = score_run(&passing_run(), std::slice::from_ref(&pinned));
+        let baseline = score_run(&passing_run(), std::slice::from_ref(&pinned), None);
         let candidate = score_run(
             &RecordedRun::new(
                 "No result was recorded.",
@@ -1050,6 +1229,7 @@ mod tests {
                 Duration::from_millis(80),
             ),
             &[pinned],
+            None,
         );
 
         assert_eq!(candidate.evaluated_checks(), 4);
@@ -1068,7 +1248,8 @@ mod tests {
         let scorecard = {
             let mut store = FileStore::open(&path).unwrap();
             let pinned = pin_case(&mut store, case, ["search"], NO_REQUIREMENT, None);
-            let scorecard = score_run(&passing_run(), &[pinned]);
+            let scorecard = score_run(&passing_run(), &[pinned], None);
+            store.record_run(passing_run()).unwrap();
             store.save_scorecard("candidate", &scorecard).unwrap();
             scorecard
         };
@@ -1087,9 +1268,63 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
+    /// The suite address here is `[stated]` from the table in
+    /// `a_suite_addresses_the_set_of_pins_it_holds`.
+    #[test]
+    fn a_saved_scorecard_keeps_its_run_suite_and_snapshot_across_a_reopen() {
+        fn save_with_snapshot<S>(store: &mut S, run: &RecordedRun, snapshot: &SnapshotId)
+        where
+            S: PinStore + RunStore + ScorecardStore,
+        {
+            let pinned = stated_pin(store);
+            let scorecard = score_run(run, std::slice::from_ref(&pinned), Some(snapshot.clone()));
+            store.record_run(run.clone()).unwrap();
+            store.save_scorecard("candidate", &scorecard).unwrap();
+        }
+
+        fn assert_names(scorecard: &Scorecard, run: &RecordedRun, snapshot: &SnapshotId) {
+            assert_eq!(scorecard.run_id(), run.id());
+            assert_eq!(
+                scorecard.suite_id().to_string(),
+                "suite-v1-sha256:edf016b2f93fddf984a15c83be2bb1e9f9f1830275f1fb8f8c6f5623c26c18fc"
+            );
+            assert_eq!(scorecard.snapshot(), Some(snapshot));
+        }
+
+        let run = passing_run();
+        let snapshot = SnapshotId::new("0.1.0").unwrap();
+        let path = temp_store("scorecard-provenance");
+        {
+            let mut store = FileStore::open(&path).unwrap();
+            save_with_snapshot(&mut store, &run, &snapshot);
+        }
+
+        let reopened = FileStore::open(&path).unwrap();
+        assert_names(
+            &reopened.load_scorecard("candidate").unwrap(),
+            &run,
+            &snapshot,
+        );
+
+        drop(reopened);
+        fs::remove_dir_all(path).unwrap();
+
+        let mut memory = InMemoryStore::new();
+        save_with_snapshot(&mut memory, &run, &snapshot);
+        assert_names(
+            &memory.load_scorecard("candidate").unwrap(),
+            &run,
+            &snapshot,
+        );
+    }
+
     #[test]
     fn an_older_store_file_is_rejected_instead_of_reinterpreted() {
-        for (version, header) in [(1, b"HERTZ-FILE-1\n"), (2, b"HERTZ-FILE-2\n")] {
+        for (version, header) in [
+            (1, b"HERTZ-FILE-1\n"),
+            (2, b"HERTZ-FILE-2\n"),
+            (3, b"HERTZ-FILE-3\n"),
+        ] {
             let path = temp_store(&format!("legacy-{version}"));
             fs::create_dir_all(&path).unwrap();
             fs::write(path.join("store.bin"), header).unwrap();
@@ -1183,7 +1418,7 @@ mod tests {
     fn a_scorecard_naming_an_unregistered_pin_is_refused() {
         let mut elsewhere = InMemoryStore::new();
         let pinned = pin_case(&mut elsewhere, case(), ["search"], NO_REQUIREMENT, None);
-        let scorecard = score_run(&passing_run(), &[pinned]);
+        let scorecard = score_run(&passing_run(), &[pinned], None);
         let pin_id = scorecard.cases()[0].pin_id();
 
         let mut empty = InMemoryStore::new();
@@ -1192,6 +1427,39 @@ mod tests {
             empty.save_scorecard("candidate", &scorecard),
             Err(StoreError::PinNotFound(pin_id))
         );
+    }
+
+    #[test]
+    fn a_scorecard_naming_an_unrecorded_run_is_refused() {
+        let mut elsewhere = InMemoryStore::new();
+        let pinned = stated_pin(&mut elsewhere);
+        let scorecard = score_run(&passing_run(), std::slice::from_ref(&pinned), None);
+        let run_id = scorecard.run_id();
+
+        let path = temp_store("unrecorded-run");
+        let mut file = FileStore::open(&path).unwrap();
+        stated_pin(&mut file);
+        let mut memory = InMemoryStore::new();
+        stated_pin(&mut memory);
+
+        for refused in [
+            file.save_scorecard("candidate", &scorecard),
+            memory.save_scorecard("candidate", &scorecard),
+        ] {
+            assert_eq!(refused, Err(StoreError::RunNotFound(run_id)));
+        }
+        for missing in [
+            file.load_scorecard("candidate"),
+            memory.load_scorecard("candidate"),
+        ] {
+            assert_eq!(
+                missing,
+                Err(StoreError::ScorecardNotFound("candidate".to_owned()))
+            );
+        }
+
+        drop(file);
+        fs::remove_dir_all(path).unwrap();
     }
 
     /// A pin whose case the store does not hold would be unscoreable.
@@ -1212,7 +1480,7 @@ mod tests {
         let pinned = deployment_pin(&mut store);
         let prod_before = store.prod();
 
-        let scorecard = score_run(&passing_run(), std::slice::from_ref(&pinned));
+        let scorecard = score_run(&passing_run(), std::slice::from_ref(&pinned), None);
 
         assert!(scorecard.passed());
         assert!(store.prod().is_empty());
@@ -1233,11 +1501,12 @@ mod tests {
         {
             let mut store = FileStore::open(&path).unwrap();
             let pinned = pin_case(&mut store, case(), ["search"], NO_REQUIREMENT, None);
-            let scorecard = score_run(&passing_run(), &[pinned]);
+            let scorecard = score_run(&passing_run(), &[pinned], None);
             assert_eq!(
                 scorecard.cases()[0].checks()[2].outcome(),
                 CheckOutcome::NotEvaluated
             );
+            store.record_run(passing_run()).unwrap();
             store.save_scorecard("candidate", &scorecard).unwrap();
         }
 
@@ -1257,6 +1526,39 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
+    #[test]
+    fn an_edited_run_or_suite_digest_in_a_stored_scorecard_is_refused() {
+        const NAME: &[u8] = b"candidate";
+        for (digest_offset, expected) in [(0, "unknown run"), (32, "does not match its pins")] {
+            let path = temp_store("tampered-scorecard");
+            {
+                let mut store = FileStore::open(&path).unwrap();
+                let pinned = stated_pin(&mut store);
+                let scorecard = score_run(&passing_run(), std::slice::from_ref(&pinned), None);
+                store.record_run(passing_run()).unwrap();
+                store.save_scorecard("candidate", &scorecard).unwrap();
+            }
+
+            let file = path.join("store.bin");
+            let mut bytes = fs::read(&file).unwrap();
+            let name = bytes
+                .windows(NAME.len())
+                .position(|window| window == NAME)
+                .expect("the stored scorecard did not contain its name");
+            bytes[name + NAME.len() + digest_offset] ^= 1;
+            fs::write(&file, &bytes).unwrap();
+
+            match FileStore::open(&path) {
+                Err(StoreError::InvalidData(message)) => {
+                    assert!(message.contains(expected), "{message}");
+                }
+                other => panic!("expected invalid stored data, got {other:?}"),
+            }
+
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
     /// Re-saving the same scorecard must not grow the log.
     ///
     /// A gate re-scores on every run, so an append per repeat grows the store
@@ -1268,16 +1570,16 @@ mod tests {
         let path = temp_store("idempotent-scorecard");
         let mut store = FileStore::open(&path).unwrap();
         let pinned = deployment_pin(&mut store);
-        let passing = score_run(&passing_run(), std::slice::from_ref(&pinned));
-        let failing = score_run(
-            &RecordedRun::new(
-                "No result was recorded.",
-                ["search", "report"],
-                ["plan", "search", "report", "finish"],
-                Duration::from_millis(80),
-            ),
-            std::slice::from_ref(&pinned),
+        let failing_run = RecordedRun::new(
+            "No result was recorded.",
+            ["search", "report"],
+            ["plan", "search", "report", "finish"],
+            Duration::from_millis(80),
         );
+        let passing = score_run(&passing_run(), std::slice::from_ref(&pinned), None);
+        let failing = score_run(&failing_run, std::slice::from_ref(&pinned), None);
+        store.record_run(passing_run()).unwrap();
+        store.record_run(failing_run).unwrap();
 
         store.save_scorecard("baseline", &passing).unwrap();
         let after_first = fs::metadata(path.join("store.bin")).unwrap().len();
@@ -1616,7 +1918,9 @@ mod tests {
                             None,
                         );
                         store.approve(&pinned.pin_id()).unwrap();
-                        let scorecard = score_run(&passing_run(), std::slice::from_ref(&pinned));
+                        let scorecard =
+                            score_run(&passing_run(), std::slice::from_ref(&pinned), None);
+                        store.record_run(passing_run()).unwrap();
                         store.save_scorecard(writer, &scorecard).unwrap();
                     });
                 }
@@ -1675,10 +1979,10 @@ mod tests {
             ["plan", "search", "report"],
             Some(Duration::from_millis(100)),
         );
-        let scorecard = score_run(&passing_run(), std::slice::from_ref(&approved));
-        store.save_scorecard("candidate", &scorecard).unwrap();
+        let scorecard = score_run(&passing_run(), std::slice::from_ref(&approved), None);
         let recorded = store.record_run(passing_run()).unwrap();
         assert_eq!(store.load_run(&recorded), Ok(passing_run()));
+        store.save_scorecard("candidate", &scorecard).unwrap();
         (approved.pin_id(), unapproved.pin_id(), scorecard, recorded)
     }
 

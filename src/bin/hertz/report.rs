@@ -530,14 +530,13 @@ A recorded run file is hertz-run-v1. An unknown key is refused:
   elapsed_ms=80
 
 Re-baselining. A recorded run has an address, and the score report prints it
-as the run field. The store keeps the run of every scorecard saved with
---save. A saved scorecard does not yet name its run, so it is still not a
-self-sufficient baseline. After any requirement edit, re-score the
+as the run field. A saved scorecard names its run and suite, and a snapshot
+when the caller gave one. The store keeps that run. The command line still
+reads a recorded run from a file, so a harness that re-scores from the command
+line still keeps those bytes. After any requirement edit, re-score the
 baseline's recorded run under the new pins:
 
   hertz score --run baseline.run --save baseline
-
-Keep the recorded run bytes, not only the scorecard.
 ";
 
 #[cfg(test)]
@@ -555,7 +554,7 @@ mod tests {
     /// because every path that produces one validates the surface against its
     /// pin.
     fn score(tools: &[&str], steps: &[&str], latency: Option<u64>, run: &RecordedRun) -> Scorecard {
-        score_run(run, &[pinned(tools, steps, latency)])
+        score_run(run, &[pinned(tools, steps, latency)], None)
     }
 
     fn pinned(tools: &[&str], steps: &[&str], latency: Option<u64>) -> PinnedCase {
@@ -625,7 +624,7 @@ mod tests {
 
     #[test]
     fn an_empty_suite_judged_nothing_and_does_not_open_the_gate() {
-        let scorecard = score_run(&passing(), &[]);
+        let scorecard = score_run(&passing(), &[], None);
         assert_eq!(scored_status(&scorecard), Status::NoEvidence);
         assert_eq!(scored_status(&scorecard).code(), 5);
     }
@@ -635,6 +634,7 @@ mod tests {
         let scorecard = score_run(
             &failing(),
             &[nothing_stated(), pinned(&["report"], &[], None)],
+            None,
         );
         assert!(scorecard.failed_checks() > 0);
         assert!(scorecard
@@ -662,8 +662,8 @@ mod tests {
 
     #[test]
     fn a_comparison_of_two_scorecards_that_judged_nothing_does_not_open_the_gate() {
-        let candidate = score_run(&passing(), &[nothing_stated()]);
-        let baseline = score_run(&passing(), &[nothing_stated()]);
+        let candidate = score_run(&passing(), &[nothing_stated()], None);
+        let baseline = score_run(&passing(), &[nothing_stated()], None);
         let report = compare_scorecards(&candidate, Some(&baseline));
 
         assert_eq!(report.outcome(), ComparisonOutcome::Unchanged);
@@ -736,6 +736,7 @@ mod tests {
         let mixed = score_run(
             &run("The regression suite passed.", &["search"], 5),
             &[pinned(&["search"], &[], None), nothing_stated()],
+            None,
         );
         let report = compare_scorecards(&mixed, Some(&mixed));
 
@@ -815,9 +816,9 @@ mod tests {
         let other = pinned(&["search"], &["plan"], Some(100)).pin_id();
         let passed = score(&["search"], &[], Some(100), &passing());
         let failed = score(&["search"], &[], Some(100), &failing());
-        let one_pin = score_run(&passing(), std::slice::from_ref(&scored));
+        let one_pin = score_run(&passing(), std::slice::from_ref(&scored), None);
         let stricter = score(&["search"], &["plan"], Some(100), &passing());
-        let nothing = score_run(&passing(), &[nothing_stated()]);
+        let nothing = score_run(&passing(), &[nothing_stated()], None);
 
         vec![
             ("version", Outcome::Versioned),

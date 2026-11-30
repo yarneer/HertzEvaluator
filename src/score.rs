@@ -1,12 +1,17 @@
 use crate::{
-    encoding::{parse_digest, put_duration, put_string, put_strings, write_digest, ParseIdError},
+    encoding::{
+        parse_digest, put_duration, put_string, put_strings, put_u64, write_digest, ParseIdError,
+    },
     CaseId, PinId, PinnedCase,
 };
 use sha2::{Digest, Sha256};
-use std::{fmt, str::FromStr, time::Duration};
+use std::{error::Error, fmt, str::FromStr, time::Duration};
 
 const RUN_ID_PREFIX: &[u8] = b"hertz-evaluator.run.v1\0";
 const RUN_ID_TEXT: &str = "run-v1-sha256:";
+const SUITE_ID_PREFIX: &[u8] = b"hertz-evaluator.suite.v1\0";
+const SUITE_ID_TEXT: &str = "suite-v1-sha256:";
+const MAX_SNAPSHOT_BYTES: usize = 256;
 
 /// One completed run, recorded before scoring begins.
 ///
@@ -109,6 +114,139 @@ impl FromStr for RunId {
         parse_digest(RUN_ID_TEXT, text).map(Self)
     }
 }
+
+/// A version-1, SHA-256 content address for the set of pins a scorecard judged
+/// against.
+///
+/// The encoding is frozen and documented in the crate root. A pin listed twice
+/// counts once, and the address depends on the set of pins and not on the order
+/// they come in, so a suite assembled in two different orders has one `SuiteId`.
+/// A `SuiteId` is a different kind of value from a [`CaseId`], a [`PinId`] or a
+/// [`RunId`]: they do not convert, and their text forms carry different
+/// prefixes. The suite address does not decide whether two scorecards are
+/// comparable; [`crate::compare_scorecards`] reads only the cases and pins each
+/// one judged.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SuiteId([u8; 32]);
+
+impl SuiteId {
+    /// Returns the underlying SHA-256 digest.
+    pub const fn digest(self) -> [u8; 32] {
+        self.0
+    }
+
+    pub(crate) const fn from_digest(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+
+    pub(crate) fn of(pins: impl Iterator<Item = PinId>) -> Self {
+        let mut digests: Vec<_> = pins.map(PinId::digest).collect();
+        digests.sort_unstable();
+        digests.dedup();
+        let mut encoded = Vec::new();
+        encoded.extend_from_slice(SUITE_ID_PREFIX);
+        put_u64(&mut encoded, digests.len() as u64);
+        for digest in &digests {
+            encoded.extend_from_slice(digest);
+        }
+        Self(Sha256::digest(encoded).into())
+    }
+}
+
+impl fmt::Display for SuiteId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_digest(formatter, SUITE_ID_TEXT, &self.0)
+    }
+}
+
+impl FromStr for SuiteId {
+    type Err = ParseIdError;
+
+    /// Parses the display form, the only public way to build a `SuiteId` from
+    /// text.
+    ///
+    /// A digest arriving from outside is therefore checked for its kind and its
+    /// shape before it can name a suite.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        parse_digest(SUITE_ID_TEXT, text).map(Self)
+    }
+}
+
+/// The identity of the snapshot that produced a run, supplied by the caller.
+///
+/// The evaluator records a `SnapshotId` and never interprets it. It never runs
+/// an agent, so it cannot verify what produced a run, and the correctness of
+/// the identifier is the caller's responsibility.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SnapshotId(String);
+
+impl SnapshotId {
+    /// Builds a snapshot identifier that reads back exactly as `text`.
+    ///
+    /// Refuses an empty text, a text longer than 256 bytes, and a text holding
+    /// a control character, in that order.
+    pub fn new(text: impl Into<String>) -> Result<Self, InvalidSnapshot> {
+        let text = text.into();
+        if text.is_empty() {
+            return Err(InvalidSnapshot::Empty);
+        }
+        if text.len() > MAX_SNAPSHOT_BYTES {
+            return Err(InvalidSnapshot::TooLong(text.len()));
+        }
+        if let Some(index) = text
+            .char_indices()
+            .find_map(|(index, character)| character.is_control().then_some(index))
+        {
+            return Err(InvalidSnapshot::Control(index));
+        }
+        Ok(Self(text))
+    }
+
+    /// Returns the identifier as it was supplied.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SnapshotId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Why [`SnapshotId::new`] refused a snapshot identifier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidSnapshot {
+    /// The identifier is empty.
+    Empty,
+    /// The identifier is longer than 256 bytes. The payload is its byte length.
+    TooLong(usize),
+    /// The identifier holds a control character. The payload is the byte index
+    /// of the first one.
+    Control(usize),
+}
+
+impl fmt::Display for InvalidSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("snapshot identifier is empty"),
+            Self::TooLong(length) => {
+                write!(
+                    formatter,
+                    "snapshot identifier is {length} bytes, over the {MAX_SNAPSHOT_BYTES}-byte limit"
+                )
+            }
+            Self::Control(index) => {
+                write!(
+                    formatter,
+                    "snapshot identifier holds a control character at byte {index}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for InvalidSnapshot {}
 
 /// A deterministic check category.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -245,12 +383,33 @@ impl CaseScore {
 }
 
 /// Deterministic results for one recorded run and a pinned set of cases.
+///
+/// A scorecard names the run it judged, the set of pins it judged against, and
+/// the snapshot that produced the run when the caller named one.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Scorecard {
+    run: RunId,
+    suite: SuiteId,
+    snapshot: Option<SnapshotId>,
     cases: Vec<CaseScore>,
 }
 
 impl Scorecard {
+    /// Returns the recorded run this scorecard judged.
+    pub const fn run_id(&self) -> RunId {
+        self.run
+    }
+
+    /// Returns the address of the set of pins this scorecard judged against.
+    pub const fn suite_id(&self) -> SuiteId {
+        self.suite
+    }
+
+    /// Returns the snapshot identifier supplied when the run was scored.
+    pub fn snapshot(&self) -> Option<&SnapshotId> {
+        self.snapshot.as_ref()
+    }
+
     /// Returns case results in the same order as the pinned input.
     pub fn cases(&self) -> &[CaseScore] {
         &self.cases
@@ -294,8 +453,15 @@ impl Scorecard {
     /// a check was evaluated is refused, which is what lets a comparison trust
     /// the [`PinId`] alone.
     pub(crate) fn restore(
+        run: &RecordedRun,
+        stored_suite: SuiteId,
+        snapshot: Option<SnapshotId>,
         rows: Vec<(PinnedCase, [CheckOutcome; 4])>,
     ) -> Result<Self, RestoreError> {
+        let suite = SuiteId::of(rows.iter().map(|(pinned, _)| pinned.pin_id()));
+        if suite != stored_suite {
+            return Err(RestoreError::SuiteMismatch);
+        }
         let mut cases = Vec::with_capacity(rows.len());
         for (pinned, outcomes) in rows {
             let mut checks = CheckKind::ALL.map(|kind| CheckResult {
@@ -317,14 +483,20 @@ impl Scorecard {
                 checks,
             });
         }
-        Ok(Self { cases })
+        Ok(Self {
+            run: run.id(),
+            suite,
+            snapshot,
+            cases,
+        })
     }
 }
 
-/// A stored scorecard that contradicts the pin it names.
+/// A stored scorecard that contradicts a pin it names, or the set of them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RestoreError {
     SurfaceMismatch { pin: PinId, kind: CheckKind },
+    SuiteMismatch,
 }
 
 impl fmt::Display for RestoreError {
@@ -334,6 +506,9 @@ impl fmt::Display for RestoreError {
                 formatter,
                 "stored scorecard disagrees with {pin} about whether {kind:?} was evaluated"
             ),
+            Self::SuiteMismatch => {
+                formatter.write_str("stored scorecard suite id does not match its pins")
+            }
         }
     }
 }
@@ -342,8 +517,14 @@ impl fmt::Display for RestoreError {
 ///
 /// Each check reports [`CheckOutcome::NotEvaluated`] when
 /// [`PinnedCase::evaluates`] is false for it, so an unrecorded constraint never
-/// reads as a satisfied one.
-pub fn score_run(run: &RecordedRun, pinned_cases: &[PinnedCase]) -> Scorecard {
+/// reads as a satisfied one. The scorecard names `run` and the set of pins it
+/// was judged against, and carries `snapshot` as supplied. Scoring makes no
+/// network call and reads no clock.
+pub fn score_run(
+    run: &RecordedRun,
+    pinned_cases: &[PinnedCase],
+    snapshot: Option<SnapshotId>,
+) -> Scorecard {
     let cases = pinned_cases
         .iter()
         .map(|pinned| CaseScore {
@@ -361,7 +542,12 @@ pub fn score_run(run: &RecordedRun, pinned_cases: &[PinnedCase]) -> Scorecard {
             }),
         })
         .collect();
-    Scorecard { cases }
+    Scorecard {
+        run: run.id(),
+        suite: SuiteId::of(pinned_cases.iter().map(PinnedCase::pin_id)),
+        snapshot,
+        cases,
+    }
 }
 
 fn satisfies(run: &RecordedRun, pinned: &PinnedCase, kind: CheckKind) -> bool {

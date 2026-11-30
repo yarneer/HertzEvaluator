@@ -169,7 +169,7 @@ fn execute(
                 Suite::Pins(ids) => ids.iter().map(|id| store.load_pinned(id)).collect(),
             }
             .map_err(Failure::Store)?;
-            let scorecard = score_run(&run, &pinned);
+            let scorecard = score_run(&run, &pinned, None);
             let run_id = run.id();
             if let Some(name) = &save {
                 store.record_run(run).map_err(Failure::Store)?;

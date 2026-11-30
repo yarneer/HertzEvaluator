@@ -20,7 +20,7 @@ Version `0.1.0`, `publish = false`. One dependency, `sha2`. Ships a library and
 a `hertz` binary for CI harnesses.
 
 ```bash
-cargo test                                # 144 tests: library, binary, integration
+cargo test                                # 153 tests: library, binary, integration
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
@@ -112,12 +112,13 @@ which fails, and a false failure is indistinguishable from a real one.
 
 ### Re-baselining
 
-A recorded run has an address, and the `score` report prints it as `run`. The
-store keeps the run of every scorecard saved with `--save`. A saved scorecard
-does not yet name its run, so it is still not a self-sufficient baseline. After
-any requirement edit the two scorecards were judged against different pins and
-`compare` reports `2`. Repair it by re-scoring the baseline's recorded run under
-the new pins, which is why the harness still has to keep those bytes:
+A recorded run has an address, and the `score` report prints it as `run`. A
+saved scorecard names its run and suite, and a snapshot when the caller gave
+one. The store keeps that run. The command line still reads a recorded run from
+a file, so a harness that re-scores from the command line still keeps those
+bytes. After any requirement edit the two scorecards were judged against
+different pins and `compare` reports `2`. Repair it by re-scoring the
+baseline's recorded run under the new pins:
 
 ```bash
 hertz score --store .hertz --run baseline.run --save baseline
@@ -156,7 +157,7 @@ let run = RecordedRun::new(
     Duration::from_millis(80),
 );
 
-let candidate = score_run(&run, &store.prod_suite()?);
+let candidate = score_run(&run, &store.prod_suite()?, None);
 let baseline = store.load_scorecard("baseline").ok();
 let report = compare_scorecards(&candidate, baseline.as_ref());
 
@@ -177,7 +178,16 @@ requirements, so a pin address transitively covers the reviewed text without
 reopening the frozen `case-v1` encoding. `RunId` is `run-v1-sha256:<hex>` over
 a recorded run's output, tool names, trajectory steps and elapsed time. A
 `RecordedRun` computes its own address when it is constructed, and `id()`
-returns it.
+returns it. `SuiteId` is `suite-v1-sha256:<hex>` over the set of pins a
+scorecard judged against, with each pin counted once and the digests sorted, so
+a suite has one address however it was assembled.
+
+A scorecard carries its `RunId`, its `SuiteId`, and a `SnapshotId` when the
+caller named one. A `SnapshotId` is not derived from anything. The caller
+supplies it and the evaluator records it without interpreting it, because the
+evaluator never runs an agent and cannot see what produced a run. Its
+correctness is the caller's responsibility. `SnapshotId::new` refuses an empty
+text, a text longer than 256 bytes, and a text holding a control character.
 
 - The same content registers to the same id, and registering it again writes
   nothing.
@@ -188,7 +198,7 @@ returns it.
   requirement is all-of and means the same thing. That is a false incomparable
   in the safe direction, and it keeps the accessors returning what was
   registered.
-- All three encodings are frozen. Any change takes a new version.
+- All four encodings are frozen. Any change takes a new version.
 
 ## The four deterministic checks
 
@@ -241,18 +251,23 @@ including across a reopen in a separate process.
 record for it, and `hertz score --save` records the run before it saves the
 scorecard.
 
+A saved scorecard names its run, its suite and an optional snapshot. A store
+refuses to save one whose run or pin it does not hold.
+
 Replay recomputes every stored case, pin and run address and refuses content
-that does not hash to the id it is filed under, and a scorecard naming an
-unregistered pin is refused on save. Re-registering, re-approving, re-demoting,
-re-recording a run and re-saving an equal scorecard each append nothing, so a
-gate re-scoring on every run does not grow the log.
+that does not hash to the id it is filed under. A stored scorecard is refused
+when its run is missing, when its suite address does not match the pins in its
+rows, or when its snapshot would not pass `SnapshotId::new`. Re-registering,
+re-approving, re-demoting, re-recording a run and re-saving an equal scorecard
+each append nothing, so a gate re-scoring on every run does not grow the log.
 
 Reads and appends take an exclusive advisory lock, released when the operation
 finishes and by the operating system if the process dies. The format is version
-3 (`HERTZ-FILE-3`); versions 2 and 1 are rejected with an explanation rather
-than reinterpreted, since neither recorded the constraints a pin now addresses.
-The `RUN` record was added to version 3 later. A `hertz` built before it
-refuses a store that holds one with `unknown record type`.
+4 (`HERTZ-FILE-4`). Versions 3, 2 and 1 are rejected with an explanation rather
+than reinterpreted: a version 3 scorecard recorded no run, a version 2
+scorecard no pin, and a version 1 scorecard could not tell a passed check from
+an unevaluated one. A `hertz` built before version 4 refuses a version 4 store
+with `missing file-store header`.
 
 ## Examples
 

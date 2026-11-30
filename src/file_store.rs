@@ -3,7 +3,8 @@ use crate::{
     promotion::require_a_stated_requirement,
     store::sorted,
     Approval, Case, CaseId, CaseStore, CheckOutcome, Pin, PinId, PinPromotion, PinStore,
-    PinnedCase, RecordedRun, RunId, RunStore, Scorecard, ScorecardStore, StoreError,
+    PinnedCase, RecordedRun, RunId, RunStore, Scorecard, ScorecardStore, SnapshotId, StoreError,
+    SuiteId,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -13,7 +14,8 @@ use std::{
     time::Duration,
 };
 
-const MAGIC: &[u8] = b"HERTZ-FILE-3\n";
+const MAGIC: &[u8] = b"HERTZ-FILE-4\n";
+const MAGIC_V3: &[u8] = b"HERTZ-FILE-3\n";
 const MAGIC_V2: &[u8] = b"HERTZ-FILE-2\n";
 const MAGIC_V1: &[u8] = b"HERTZ-FILE-1\n";
 const CASE: u8 = 1;
@@ -43,21 +45,21 @@ const RUN: u8 = 6;
 /// - `APPROVE` and `DEMOTE` hold `pin[32]`. Replay resolves the pin to its
 ///   case, so `prod` holds one pin per case and an approval cannot name a case
 ///   whose requirements were never recorded.
-/// - `SCORECARD` holds the name, a case count, and then `pin[32]` with one
-///   [`CheckOutcome`] byte per check in [`crate::CheckKind::ALL`] order: `0`
-///   not evaluated, `1` passed, `2` failed. The record carries no check
-///   category, because position in that one list is the category, and no case
-///   id, because the case is the one its pin names.
+/// - `SCORECARD` holds the name, `run[32] suite[32] snapshot`, a case count,
+///   and then `pin[32]` with one [`CheckOutcome`] byte per check in
+///   [`crate::CheckKind::ALL`] order: `0` not evaluated, `1` passed, `2`
+///   failed. `snapshot` is `0`, or `1` followed by the identifier as a string.
+///   The record carries no check category, because position in that one list
+///   is the category, and no case id, because the case is the one its pin
+///   names. Replay refuses a record whose run has not been replayed, whose
+///   suite id is not the address of the pins in its rows, or whose snapshot
+///   identifier [`SnapshotId::new`] refuses.
 ///
-/// `RUN` was added without a new format version. A file written before it holds
-/// no tag `6`, so it replays as before. A binary from before it refuses that
-/// tag as an unknown record type and misreads nothing, because the tag is read
-/// before any byte of the record.
-///
-/// Version 2 is refused rather than migrated: its scorecards carried no pin, so
-/// there is no honest pin to give them. Version 1 is refused for the older
-/// reason that its scorecards could not tell a check that passed a stated
-/// requirement from one that had no requirement to check.
+/// Every earlier version is refused rather than migrated. Version 3 scorecards
+/// recorded no run, so any run given to them would be invented. Version 2
+/// scorecards carried no pin, so there is no honest pin to give them. Version 1
+/// scorecards could not tell a check that passed a stated requirement from one
+/// that had no requirement to check.
 ///
 /// # Concurrent access
 ///
@@ -107,6 +109,13 @@ impl FileStore {
         let mut reader = Reader::new(&bytes);
         match reader.take(MAGIC.len())? {
             header if header == MAGIC => {}
+            header if header == MAGIC_V3 => {
+                return Err(StoreError::UnsupportedFormat(
+                    "store.bin was written by format version 3, whose scorecards \
+                     recorded no run, so any run given to them would be invented"
+                        .to_owned(),
+                ))
+            }
             header if header == MAGIC_V2 => {
                 return Err(StoreError::UnsupportedFormat(
                     "store.bin was written by format version 2, whose approvals \
@@ -154,7 +163,7 @@ impl FileStore {
     fn replay(&mut self, tag: u8, reader: &mut Reader<'_>) -> Result<(), StoreError> {
         match tag {
             CASE => {
-                let id = reader.id()?;
+                let id = CaseId::from_digest(reader.digest()?);
                 let wording = reader.string()?;
                 let count = reader.count(8)?;
                 let mut facts = Vec::with_capacity(count);
@@ -176,8 +185,8 @@ impl FileStore {
                 }
             }
             PIN => {
-                let id = reader.pin_id()?;
-                let case = reader.id()?;
+                let id = PinId::from_digest(reader.digest()?);
+                let case = CaseId::from_digest(reader.digest()?);
                 let tools = reader.strings()?;
                 let trajectory = reader.strings()?;
                 let ceiling = reader.duration("latency ceiling")?;
@@ -199,7 +208,7 @@ impl FileStore {
                 }
             }
             RUN => {
-                let id = reader.run_id()?;
+                let id = RunId::from_digest(reader.digest()?);
                 let output = reader.string()?;
                 let tools = reader.strings()?;
                 let trajectory = reader.strings()?;
@@ -221,7 +230,7 @@ impl FileStore {
                 }
             }
             APPROVE | DEMOTE => {
-                let id = reader.pin_id()?;
+                let id = PinId::from_digest(reader.digest()?);
                 let Some(pin) = self.pins.get(&id).cloned() else {
                     return Err(invalid("promotion references an unknown pin"));
                 };
@@ -249,18 +258,30 @@ impl FileStore {
             }
             SCORECARD => {
                 let name = reader.string()?;
+                let run = RunId::from_digest(reader.digest()?);
+                let suite = SuiteId::from_digest(reader.digest()?);
+                let snapshot = match reader.byte()? {
+                    0 => None,
+                    1 => Some(SnapshotId::new(reader.string()?).map_err(|_| {
+                        invalid("stored scorecard holds an invalid snapshot identifier")
+                    })?),
+                    _ => return Err(invalid("unknown snapshot tag")),
+                };
                 let count = reader.count(36)?;
                 let mut rows = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let pin = reader.pin_id()?;
+                    let pin = PinId::from_digest(reader.digest()?);
                     let mut outcomes = [CheckOutcome::NotEvaluated; 4];
                     for outcome in &mut outcomes {
                         *outcome = reader.outcome()?;
                     }
                     rows.push((self.load_pinned(&pin)?, outcomes));
                 }
-                let scorecard =
-                    Scorecard::restore(rows).map_err(|error| invalid(error.to_string()))?;
+                let Some(recorded) = self.runs.get(&run) else {
+                    return Err(invalid("stored scorecard names an unknown run"));
+                };
+                let scorecard = Scorecard::restore(recorded, suite, snapshot, rows)
+                    .map_err(|error| invalid(error.to_string()))?;
                 self.scorecards.insert(name, scorecard);
             }
             _ => return Err(invalid("unknown record type")),
@@ -438,24 +459,13 @@ impl PinPromotion for FileStore {
 
 impl ScorecardStore for FileStore {
     fn save_scorecard(&mut self, name: &str, scorecard: &Scorecard) -> Result<(), StoreError> {
-        // Saving a scorecard that is already stored under this name appends
-        // nothing, the same way `register` and `approve` already return early
-        // on a repeat. Without this the log grows on every re-score, and a gate
-        // re-scores on every run, with no reclaim. Measured on this format: a
-        // one-case scorecard under a five-character name appends 58 bytes, 36
-        // of them the case, so a 13-case suite appends 490. The 884 bytes the
-        // earlier comment quoted was measured against format 2, whose record
-        // carried a kind byte per check and a stored case id; this change made
-        // the number wrong. A *different* scorecard under the same name still
-        // appends, because replay takes the last record, which is how an
-        // overwrite works.
-        //
-        // `InMemoryStore` needs no such guard: inserting an equal value into
-        // its map is already a no-op, so the two backends stay in step.
         for case in scorecard.cases() {
             if !self.pins.contains_key(&case.pin_id()) {
                 return Err(StoreError::PinNotFound(case.pin_id()));
             }
+        }
+        if !self.runs.contains_key(&scorecard.run_id()) {
+            return Err(StoreError::RunNotFound(scorecard.run_id()));
         }
         if self.scorecards.get(name) == Some(scorecard) {
             return Ok(());
@@ -463,6 +473,15 @@ impl ScorecardStore for FileStore {
 
         let mut record = vec![SCORECARD];
         put_string(&mut record, name);
+        record.extend_from_slice(&scorecard.run_id().digest());
+        record.extend_from_slice(&scorecard.suite_id().digest());
+        match scorecard.snapshot() {
+            None => record.push(0),
+            Some(snapshot) => {
+                record.push(1);
+                put_string(&mut record, snapshot.as_str());
+            }
+        }
         encode_u64(&mut record, scorecard.cases().len())?;
         for case in scorecard.cases() {
             record.extend_from_slice(&case.pin_id().digest());
@@ -555,28 +574,10 @@ impl<'a> Reader<'a> {
             .map_err(|_| invalid("stored string is not UTF-8"))
     }
 
-    fn id(&mut self) -> Result<CaseId, StoreError> {
-        Ok(CaseId::from_digest(
-            self.take(32)?
-                .try_into()
-                .map_err(|_| invalid("invalid case id"))?,
-        ))
-    }
-
-    fn pin_id(&mut self) -> Result<PinId, StoreError> {
-        Ok(PinId::from_digest(
-            self.take(32)?
-                .try_into()
-                .map_err(|_| invalid("invalid pin id"))?,
-        ))
-    }
-
-    fn run_id(&mut self) -> Result<RunId, StoreError> {
-        Ok(RunId::from_digest(
-            self.take(32)?
-                .try_into()
-                .map_err(|_| invalid("invalid run id"))?,
-        ))
+    fn digest(&mut self) -> Result<[u8; 32], StoreError> {
+        self.take(32)?
+            .try_into()
+            .map_err(|_| invalid("invalid digest"))
     }
 
     fn strings(&mut self) -> Result<Vec<String>, StoreError> {
