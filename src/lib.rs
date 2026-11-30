@@ -1,5 +1,9 @@
 //! An independent evaluator and regression gate for agent snapshots.
 //!
+//! In CI, `tools/frozen_vectors.py` re-derives every address the tests pin
+//! from the byte sequences documented below, and a new pinned address needs a
+//! row there.
+//!
 //! # Case identity encoding
 //!
 //! [`CaseId`] version 1 is SHA-256 over this canonical byte sequence:

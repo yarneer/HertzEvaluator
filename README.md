@@ -25,6 +25,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
+In CI, `tools/frozen_vectors.py` re-derives every address the tests pin from
+the documented bytes, and a new pinned address needs a row there.
+
 ## What gets approved
 
 A **case** is what a human reads: wording plus an ordered list of required
