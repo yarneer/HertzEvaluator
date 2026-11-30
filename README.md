@@ -25,6 +25,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
+In CI, `tools/frozen_vectors.py` re-derives every address the tests pin from
+the documented bytes, and a new pinned address needs a row there.
+
 ## What gets approved
 
 A **case** is what a human reads: wording plus an ordered list of required
@@ -285,8 +288,9 @@ cargo run --example register_case         # content addressing, then a forged id
 
 ## CI
 
-`.github/workflows/ci.yml` runs `cargo test`, `cargo fmt --check`, and
-`cargo clippy --all-targets -- -D warnings` on pull requests into `dev`.
+`.github/workflows/ci.yml` runs `python3 tools/frozen_vectors.py --check`,
+`cargo test`, `cargo fmt --check`, and `cargo clippy --all-targets -- -D warnings`
+on pull requests into `dev`.
 
 ## License
 

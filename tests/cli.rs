@@ -166,8 +166,6 @@ const MISSING_A_TOOL: &str = "hertz-run-v1\n\
                               step=search\n\
                               elapsed_ms=80\n";
 
-/// The address of `examples/fixtures/pass.run` under the documented `run-v1`
-/// encoding, derived independently of the implementation.
 const PASS_RUN: &str =
     "run-v1-sha256:92f77bf4f248bcdfa09b7f53fe9eafdb6e0133bda146b8855aa63ff9aacdbf76";
 

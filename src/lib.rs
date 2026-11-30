@@ -1,5 +1,9 @@
 //! An independent evaluator and regression gate for agent snapshots.
 //!
+//! In CI, `tools/frozen_vectors.py` re-derives every address the tests pin
+//! from the byte sequences documented below, and a new pinned address needs a
+//! row there.
+//!
 //! # Case identity encoding
 //!
 //! [`CaseId`] version 1 is SHA-256 over this canonical byte sequence:
@@ -265,9 +269,6 @@ mod tests {
         assert_ne!(original, check_edit);
     }
 
-    /// The `pin-v1` digests here were computed from the byte sequence the
-    /// crate root documents, independently of this implementation. Every later
-    /// stored pin, approval and scorecard keys on these bytes.
     #[test]
     fn a_pin_addresses_its_case_and_the_requirements_it_states() {
         let mut store = InMemoryStore::new();
@@ -295,9 +296,7 @@ mod tests {
         assert_eq!(stated.latency_ceiling(), Some(Duration::from_millis(100)));
     }
 
-    /// The `run-v1` digest here was computed from the byte sequence the crate
-    /// root documents, independently of this implementation. The run is the one
-    /// `examples/fixtures/pass.run` records.
+    /// The run is the one `examples/fixtures/pass.run` records.
     #[test]
     fn a_run_addresses_its_output_tools_trajectory_and_elapsed_time() {
         let run = RecordedRun::new(
@@ -313,7 +312,6 @@ mod tests {
         );
     }
 
-    /// Each expected address was derived from the documented bytes the same way.
     #[test]
     fn a_run_that_differs_in_any_component_has_a_different_address() {
         const BASE: &str =
@@ -470,8 +468,6 @@ mod tests {
         );
     }
 
-    /// The `suite-v1` digests here were computed from the byte sequence the
-    /// crate root documents, independently of this implementation.
     #[test]
     fn a_suite_addresses_the_set_of_pins_it_holds() {
         let mut store = InMemoryStore::new();
@@ -820,8 +816,6 @@ mod tests {
         assert_eq!(named.snapshot(), Some(&snapshot));
     }
 
-    /// The expected address was derived from the documented bytes the same way
-    /// as in `a_suite_addresses_the_set_of_pins_it_holds`.
     #[test]
     fn a_suite_address_does_not_depend_on_the_order_its_pins_were_approved_in() {
         fn suite_address(deployment_first: bool) -> SuiteId {
@@ -1268,8 +1262,6 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
-    /// The suite address here is `[stated]` from the table in
-    /// `a_suite_addresses_the_set_of_pins_it_holds`.
     #[test]
     fn a_saved_scorecard_keeps_its_run_suite_and_snapshot_across_a_reopen() {
         fn save_with_snapshot<S>(store: &mut S, run: &RecordedRun, snapshot: &SnapshotId)
