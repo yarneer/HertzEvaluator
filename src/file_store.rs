@@ -459,15 +459,6 @@ impl PinPromotion for FileStore {
 
 impl ScorecardStore for FileStore {
     fn save_scorecard(&mut self, name: &str, scorecard: &Scorecard) -> Result<(), StoreError> {
-        // Saving a scorecard that is already stored under this name appends
-        // nothing, the same way `register` and `approve` already return early
-        // on a repeat. Without this the log grows on every re-score, and a gate
-        // re-scores on every run, with no reclaim. A *different* scorecard
-        // under the same name still appends, because replay takes the last
-        // record, which is how an overwrite works.
-        //
-        // `InMemoryStore` needs no such guard: inserting an equal value into
-        // its map is already a no-op, so the two backends stay in step.
         for case in scorecard.cases() {
             if !self.pins.contains_key(&case.pin_id()) {
                 return Err(StoreError::PinNotFound(case.pin_id()));

@@ -409,6 +409,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_suite_id_round_trips_its_text_and_a_run_id_text_is_refused() {
+        let suite =
+            SuiteId::of([PinId::from_digest([7; 32]), PinId::from_digest([9; 32])].into_iter());
+
+        assert_eq!(suite.to_string().parse(), Ok(suite));
+        assert_eq!(
+            "run-v1-sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .parse::<SuiteId>(),
+            Err(ParseIdError::WrongPrefix {
+                expected: "suite-v1-sha256:"
+            })
+        );
+    }
+
     /// A permuted tool list judges a run identically but is a different pin.
     ///
     /// Deliberate, and documented in the crate root: the lists are hashed as
@@ -456,9 +471,7 @@ mod tests {
     }
 
     /// The `suite-v1` digests here were computed from the byte sequence the
-    /// crate root documents, independently of this implementation. The two pins
-    /// are the ones `a_pin_addresses_its_case_and_the_requirements_it_states`
-    /// addresses.
+    /// crate root documents, independently of this implementation.
     #[test]
     fn a_suite_addresses_the_set_of_pins_it_holds() {
         let mut store = InMemoryStore::new();
@@ -808,8 +821,7 @@ mod tests {
     }
 
     /// The expected address was derived from the documented bytes the same way
-    /// as in `a_suite_addresses_the_set_of_pins_it_holds`. The two pins sit over
-    /// two cases so that one store can approve both.
+    /// as in `a_suite_addresses_the_set_of_pins_it_holds`.
     #[test]
     fn a_suite_address_does_not_depend_on_the_order_its_pins_were_approved_in() {
         fn suite_address(deployment_first: bool) -> SuiteId {
@@ -1514,9 +1526,6 @@ mod tests {
         fs::remove_dir_all(path).unwrap();
     }
 
-    /// A hand-edited log could otherwise file a scorecard under a run that was
-    /// never recorded or a suite that was never assembled, and every comparison
-    /// that loaded it would read it against the wrong one.
     #[test]
     fn an_edited_run_or_suite_digest_in_a_stored_scorecard_is_refused() {
         const NAME: &[u8] = b"candidate";

@@ -20,7 +20,7 @@ Version `0.1.0`, `publish = false`. One dependency, `sha2`. Ships a library and
 a `hertz` binary for CI harnesses.
 
 ```bash
-cargo test                                # 152 tests: library, binary, integration
+cargo test                                # 153 tests: library, binary, integration
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
@@ -113,12 +113,12 @@ which fails, and a false failure is indistinguishable from a real one.
 ### Re-baselining
 
 A recorded run has an address, and the `score` report prints it as `run`. A
-saved scorecard names its run, suite and snapshot, and the store keeps that
-run. The command line still reads a recorded run from a file, so a harness that
-re-scores from the command line still keeps those bytes. After any requirement
-edit the two scorecards were judged against different pins and `compare`
-reports `2`. Repair it by re-scoring the baseline's recorded run under the new
-pins:
+saved scorecard names its run and suite, and a snapshot when the caller gave
+one. The store keeps that run. The command line still reads a recorded run from
+a file, so a harness that re-scores from the command line still keeps those
+bytes. After any requirement edit the two scorecards were judged against
+different pins and `compare` reports `2`. Repair it by re-scoring the
+baseline's recorded run under the new pins:
 
 ```bash
 hertz score --store .hertz --run baseline.run --save baseline

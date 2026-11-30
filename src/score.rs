@@ -176,8 +176,7 @@ impl FromStr for SuiteId {
 ///
 /// The evaluator records a `SnapshotId` and never interprets it. It never runs
 /// an agent, so it cannot verify what produced a run, and the correctness of
-/// the identifier is the caller's responsibility. [`SnapshotId::new`] refuses
-/// only what cannot be stored and printed safely.
+/// the identifier is the caller's responsibility.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SnapshotId(String);
 

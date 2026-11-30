@@ -530,11 +530,11 @@ A recorded run file is hertz-run-v1. An unknown key is refused:
   elapsed_ms=80
 
 Re-baselining. A recorded run has an address, and the score report prints it
-as the run field. A saved scorecard names its run, suite and snapshot, and the
-store keeps that run. The command line still reads a recorded run from a file,
-so a harness that re-scores from the command line still keeps those bytes.
-After any requirement edit, re-score the baseline's recorded run under the new
-pins:
+as the run field. A saved scorecard names its run and suite, and a snapshot
+when the caller gave one. The store keeps that run. The command line still
+reads a recorded run from a file, so a harness that re-scores from the command
+line still keeps those bytes. After any requirement edit, re-score the
+baseline's recorded run under the new pins:
 
   hertz score --run baseline.run --save baseline
 ";
