@@ -156,7 +156,7 @@ let run = RecordedRun::new(
     Duration::from_millis(80),
 );
 
-let candidate = score_run(&run, &store.prod_suite()?);
+let candidate = score_run(&run, &store.prod_suite()?, None);
 let baseline = store.load_scorecard("baseline").ok();
 let report = compare_scorecards(&candidate, baseline.as_ref());
 

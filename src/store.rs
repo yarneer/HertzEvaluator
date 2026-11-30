@@ -78,9 +78,11 @@ pub trait ScorecardStore {
     /// Saves or replaces a scorecard under `name`.
     ///
     /// Fails with [`StoreError::PinNotFound`] when the scorecard names a pin
-    /// this store has not registered. A stored scorecard is then always
-    /// explainable from the store it sits in: each of its unevaluated checks
-    /// can be traced back to a stored pin that stated no requirement. An
+    /// this store has not registered, and with [`StoreError::RunNotFound`] when
+    /// the run it judged is not recorded in this store. A stored scorecard is
+    /// then always explainable from the store it sits in: each of its
+    /// unevaluated checks can be traced back to a stored pin that stated no
+    /// requirement, and the run it judged can be loaded and scored again. An
     /// unapproved pin is fine, so scoring a pin under review and saving the
     /// result stays possible.
     fn save_scorecard(&mut self, name: &str, scorecard: &Scorecard) -> Result<(), StoreError>;
@@ -274,6 +276,9 @@ impl ScorecardStore for InMemoryStore {
             if !self.pins.contains_key(&case.pin_id()) {
                 return Err(StoreError::PinNotFound(case.pin_id()));
             }
+        }
+        if !self.runs.contains_key(&scorecard.run_id()) {
+            return Err(StoreError::RunNotFound(scorecard.run_id()));
         }
         self.scorecards.insert(name.to_owned(), scorecard.clone());
         Ok(())

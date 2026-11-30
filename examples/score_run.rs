@@ -41,8 +41,8 @@ fn demonstrate() -> Result<String, String> {
 
     for (name, expected_failure) in FIXTURES {
         let run = read_fixture(name)?;
-        let first = score_run(&run, std::slice::from_ref(&pinned));
-        let second = score_run(&run, std::slice::from_ref(&pinned));
+        let first = score_run(&run, std::slice::from_ref(&pinned), None);
+        let second = score_run(&run, std::slice::from_ref(&pinned), None);
         if first != second {
             return Err(format!("{name} produced different scorecards"));
         }
@@ -93,7 +93,7 @@ fn bench_1000() -> Result<String, String> {
     let run = read_fixture("pass.run")?;
     let started = Instant::now();
     for _ in 0..1_000 {
-        if !score_run(&run, std::slice::from_ref(&pinned)).passed() {
+        if !score_run(&run, std::slice::from_ref(&pinned), None).passed() {
             return Err("passing fixture failed during benchmark".into());
         }
     }

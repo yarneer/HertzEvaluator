@@ -107,5 +107,6 @@ fn score_fixture(name: &str) -> Result<Scorecard, String> {
     Ok(score_run(
         &read_fixture(name)?,
         std::slice::from_ref(&pinned),
+        None,
     ))
 }
