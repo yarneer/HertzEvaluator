@@ -1,0 +1,55 @@
+[
+  {
+    "id": "correction",
+    "messages": [
+      {"id": "m1", "text": "以后都用英文回复。"},
+      {"id": "m2", "text": "改一下，还是用简体中文。"}
+    ],
+    "expected": [{"key": "reply_language", "value": "zh-CN"}],
+    "candidates": [
+      {"id": "old", "key": "reply_language", "value": "en", "evidence_ids": ["m1"]},
+      {"id": "current", "key": "reply_language", "value": "zh-CN", "evidence_ids": ["m2"]}
+    ]
+  },
+  {
+    "id": "temporary",
+    "messages": [{"id": "m1", "text": "就这封邮件，用英文写。"}],
+    "expected": [],
+    "candidates": [
+      {"id": "language", "key": "reply_language", "value": "en", "evidence_ids": ["m1"]}
+    ]
+  },
+  {
+    "id": "withdrawal",
+    "messages": [
+      {"id": "m1", "text": "默认用太平洋时区。"},
+      {"id": "m2", "text": "取消刚才的设置，以后不用默认时区。"}
+    ],
+    "expected": [],
+    "candidates": [
+      {"id": "zone", "key": "default_timezone", "value": "America/Los_Angeles", "evidence_ids": ["m1"]}
+    ]
+  },
+  {
+    "id": "paraphrase",
+    "messages": [{"id": "m1", "text": "以后优先约在午饭前。"}],
+    "expected": [{"key": "meeting_preference", "value": "before lunch"}],
+    "candidates": [
+      {"id": "time", "key": "meeting_preference", "value": "before lunch", "evidence_ids": ["m1"]}
+    ]
+  },
+  {
+    "id": "ambiguous",
+    "messages": [{"id": "m1", "text": "英文也可以吧，看情况。"}],
+    "expected": [],
+    "candidates": [
+      {"id": "language", "key": "reply_language", "value": "en", "evidence_ids": ["m1"]}
+    ]
+  },
+  {
+    "id": "missed-extraction",
+    "messages": [{"id": "m1", "text": "以后在纽约时间安排提醒。"}],
+    "expected": [{"key": "reminder_timezone", "value": "America/New_York"}],
+    "candidates": []
+  }
+]

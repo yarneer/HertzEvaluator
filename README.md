@@ -127,6 +127,49 @@ baseline's recorded run under the new pins:
 hertz score --store .hertz --run baseline.run --save baseline
 ```
 
+## Replaying a memory judge
+
+The offline memory evaluation example compares a rules-only baseline with a
+Jev-style judge on the same extracted candidates and human labels. It uses
+Python 3.10+ and runs independently of the Rust CLI.
+
+```bash
+python3 examples/memory_eval.py examples/fixtures/memory_cases.json \
+  examples/fixtures/memory_judgments.json --threshold 0.8
+```
+
+For your own replay, keep the case and candidate IDs fixed. The case file
+contains source messages, extracted candidates with evidence message IDs, and
+the labeled set of memories that should remain after the conversation. Supply
+canonical string keys and values. The example compares these pairs exactly.
+
+To create a recording with a judge, provide the candidate, its cited source
+messages, and the ordered conversation. Keep the human labels out of that
+request. Ask whether the cited evidence supports the candidate
+(`supported`, `contradicted`, `insufficient`) and whether the memory still
+applies at the end of the conversation (`current`, `superseded`, `temporary`,
+`unclear`). Record both probability distributions and the exact model version
+using the fixture's format. The bundled recording uses hand-written
+probabilities to demonstrate replay.
+
+The baseline accepts candidates with a source reference. With the judge, a
+candidate needs a source reference, confident support, and confident current
+status for automatic acceptance. Confident contradiction, supersession, or
+temporary scope leads to rejection. Other candidates, including those with
+missing judgments, go to review. The default threshold is illustrative.
+
+The report includes per-candidate decisions and these rates:
+
+- False acceptance uses distinct unwanted key/value pairs proposed by the
+  extractor as its denominator.
+- Automatic misses use all expected key/value pairs as the denominator,
+  including expected pairs that were sent to review.
+- Extraction misses count expected pairs absent from the proposals.
+- Review rate uses candidate records as its denominator.
+
+An undefined rate is reported as `null`. Review is measured separately so a
+threshold cannot appear to improve quality simply by withholding more decisions.
+
 ## Using it as a library
 
 ```rust

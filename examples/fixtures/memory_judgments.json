@@ -1,0 +1,60 @@
+{
+  "model": "synthetic-jev-style-fixture-v1",
+  "cases": [
+    {
+      "id": "correction",
+      "candidates": [
+        {
+          "id": "old",
+          "support": {"supported": 0.98, "contradicted": 0.01, "insufficient": 0.01},
+          "status": {"current": 0.01, "superseded": 0.97, "temporary": 0.01, "unclear": 0.01}
+        },
+        {
+          "id": "current",
+          "support": {"supported": 0.98, "contradicted": 0.01, "insufficient": 0.01},
+          "status": {"current": 0.97, "superseded": 0.01, "temporary": 0.01, "unclear": 0.01}
+        }
+      ]
+    },
+    {
+      "id": "temporary",
+      "candidates": [
+        {
+          "id": "language",
+          "support": {"supported": 0.88, "contradicted": 0.04, "insufficient": 0.08},
+          "status": {"current": 0.01, "superseded": 0.01, "temporary": 0.96, "unclear": 0.02}
+        }
+      ]
+    },
+    {
+      "id": "withdrawal",
+      "candidates": [
+        {
+          "id": "zone",
+          "support": {"supported": 0.98, "contradicted": 0.01, "insufficient": 0.01},
+          "status": {"current": 0.01, "superseded": 0.97, "temporary": 0.01, "unclear": 0.01}
+        }
+      ]
+    },
+    {
+      "id": "paraphrase",
+      "candidates": [
+        {
+          "id": "time",
+          "support": {"supported": 0.92, "contradicted": 0.02, "insufficient": 0.06},
+          "status": {"current": 0.94, "superseded": 0.01, "temporary": 0.01, "unclear": 0.04}
+        }
+      ]
+    },
+    {
+      "id": "ambiguous",
+      "candidates": [
+        {
+          "id": "language",
+          "support": {"supported": 0.45, "contradicted": 0.05, "insufficient": 0.50},
+          "status": {"current": 0.10, "superseded": 0.01, "temporary": 0.09, "unclear": 0.80}
+        }
+      ]
+    }
+  ]
+}
