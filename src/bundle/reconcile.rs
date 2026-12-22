@@ -2,6 +2,7 @@
 //! sequence/drop/gap reconciliation for `hertz-eval-bundle-v1`.
 
 use super::{
+    projection::verify_attempt_projection,
     schema::{
         BundleError, BundleErrorCode, BundlePolicy, BundleStatus, ErrorLocator, EventKind,
         EventRecord, ExpectedState, IncompleteFinding, LabelsSet, PreregisteredSample,
@@ -43,10 +44,19 @@ pub(crate) fn reconcile(
     let mut findings = Vec::new();
     for (idx, run) in runs.iter().enumerate() {
         let expected_state = labels.expected_state_for(&run.sample_key);
+        let is_single_attempt = run_index
+            .by_sample
+            .get(&run.sample_key)
+            .map_or(0, Vec::len)
+            == 1
+            && run.predecessor_attempt_id.is_none();
         let verdict = reconcile_attempt(
-            idx + 1,
-            run,
-            expected_state,
+            AttemptInput {
+                line: idx + 1,
+                run,
+                expected_state,
+                is_single_attempt,
+            },
             policy,
             &routed_events[idx],
             &mut errors,
@@ -383,15 +393,26 @@ fn route_events<'a>(
     per_run
 }
 
-fn reconcile_attempt(
-    run_line: usize,
-    run: &RunRecord,
+struct AttemptInput<'a> {
+    line: usize,
+    run: &'a RunRecord,
     expected_state: Option<ExpectedState>,
+    is_single_attempt: bool,
+}
+
+fn reconcile_attempt(
+    input: AttemptInput<'_>,
     policy: &BundlePolicy,
     attempt_events: &[(usize, &EventRecord)],
     errors: &mut Vec<BundleError>,
     findings: &mut Vec<IncompleteFinding>,
 ) -> AttemptVerdict {
+    let AttemptInput {
+        line: run_line,
+        run,
+        expected_state,
+        is_single_attempt,
+    } = input;
     let mut is_incomplete = false;
 
     if run.dropped_events > 0 {
@@ -428,6 +449,15 @@ fn reconcile_attempt(
         &mut is_incomplete,
     );
     check_policy_gaps(run_line, run, host_status, policy, findings, &mut is_incomplete);
+    verify_attempt_projection(
+        run_line,
+        run,
+        host_status,
+        is_single_attempt,
+        is_incomplete,
+        &ordered_events,
+        errors,
+    );
 
     evaluate_attempt_verdict(
         run_line,
@@ -750,6 +780,7 @@ mod tests {
             dropped_events: 0,
             gaps: Vec::new(),
             v1_projection: None,
+            non_projectable_reason: None,
         }
     }
 

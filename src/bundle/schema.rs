@@ -450,17 +450,25 @@ pub struct OptionalV1Projection {
     pub tools: Vec<String>,
     pub steps: Vec<String>,
     pub elapsed_ms: u64,
+    pub run_bytes: Option<String>,
+    pub run_id: Option<String>,
 }
 
 impl OptionalV1Projection {
     pub fn from_value(value: &Value, ctx: &str) -> Result<Self, SchemaError> {
         let obj = req_object(value, ctx)?;
-        reject_unknown_fields(obj, &["output", "tools", "steps", "elapsed_ms"], ctx)?;
+        reject_unknown_fields(
+            obj,
+            &["output", "tools", "steps", "elapsed_ms", "run_bytes", "run_id"],
+            ctx,
+        )?;
         Ok(Self {
             output: req_str(obj, "output", ctx)?,
             tools: req_string_vec(obj, "tools", ctx)?,
             steps: req_string_vec(obj, "steps", ctx)?,
             elapsed_ms: req_u64(obj, "elapsed_ms", ctx)?,
+            run_bytes: opt_str(obj, "run_bytes", ctx)?,
+            run_id: opt_nonempty_str(obj, "run_id", ctx)?,
         })
     }
 }
@@ -601,6 +609,7 @@ pub struct RunRecord {
     pub dropped_events: u64,
     pub gaps: Vec<SeqGap>,
     pub v1_projection: Option<OptionalV1Projection>,
+    pub non_projectable_reason: Option<String>,
 }
 
 impl RunRecord {
@@ -625,6 +634,7 @@ impl RunRecord {
                 "dropped_events",
                 "gaps",
                 "v1_projection",
+                "non_projectable_reason",
             ],
             ctx,
         )?;
@@ -686,6 +696,7 @@ impl RunRecord {
                 &format!("{ctx}.v1_projection"),
             )?),
         };
+        let non_projectable_reason = opt_nonempty_str(obj, "non_projectable_reason", ctx)?;
         Ok(Self {
             sample_key: SampleKey::from_value(key_val, &format!("{ctx}.sample_key"))?,
             attempt_id,
@@ -703,6 +714,7 @@ impl RunRecord {
             dropped_events,
             gaps,
             v1_projection,
+            non_projectable_reason,
         })
     }
 }
@@ -827,6 +839,40 @@ pub struct VerifyReport {
     pub disclaimer: String,
 }
 
+/// Parsed `materials/pins.json` listing scene-bound pin identifiers.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PinsSet {
+    pub pin_ids: std::collections::BTreeSet<String>,
+}
+
+impl PinsSet {
+    pub fn from_value(value: &Value) -> Result<Self, SchemaError> {
+        let obj = req_object(value, "pins.json")?;
+        reject_unknown_fields(obj, &["pins"], "pins.json")?;
+        let mut pin_ids = std::collections::BTreeSet::new();
+        if let Some(pins) = obj.get("pins") {
+            let items = pins
+                .as_array()
+                .ok_or_else(|| SchemaError::new("pins.json.pins must be an array"))?;
+            for (idx, item) in items.iter().enumerate() {
+                let ctx = format!("pins.json.pins[{idx}]");
+                let item_obj = req_object(item, &ctx)?;
+                reject_unknown_fields(item_obj, &["pin_id", "description"], &ctx)?;
+                let pin_id = req_nonempty_str(item_obj, "pin_id", &ctx)?;
+                if let Some(desc) = item_obj.get("description") {
+                    if desc.as_str().is_none() {
+                        return Err(SchemaError::new(format!(
+                            "{ctx}.description must be a string"
+                        )));
+                    }
+                }
+                pin_ids.insert(pin_id);
+            }
+        }
+        Ok(Self { pin_ids })
+    }
+}
+
 /// Validates auxiliary material JSON files (`inputs.json`, `labels.json`,
 /// `policy.json`, `pins.json`) for object shape, typed fields, and unknown keys.
 pub fn validate_material_json(name: &str, value: &Value) -> Result<(), SchemaError> {
@@ -851,25 +897,7 @@ pub fn validate_material_json(name: &str, value: &Value) -> Result<(), SchemaErr
             LabelsSet::from_value(value)?;
         }
         "pins.json" => {
-            reject_unknown_fields(obj, &["pins"], name)?;
-            if let Some(pins) = obj.get("pins") {
-                let items = pins
-                    .as_array()
-                    .ok_or_else(|| SchemaError::new(format!("{name}.pins must be an array")))?;
-                for (idx, item) in items.iter().enumerate() {
-                    let ctx = format!("{name}.pins[{idx}]");
-                    let item_obj = req_object(item, &ctx)?;
-                    reject_unknown_fields(item_obj, &["pin_id", "description"], &ctx)?;
-                    req_nonempty_str(item_obj, "pin_id", &ctx)?;
-                    if let Some(desc) = item_obj.get("description") {
-                        if desc.as_str().is_none() {
-                            return Err(SchemaError::new(format!(
-                                "{ctx}.description must be a string"
-                            )));
-                        }
-                    }
-                }
-            }
+            PinsSet::from_value(value)?;
         }
         "policy.json" => {
             BundlePolicy::from_value(value)?;

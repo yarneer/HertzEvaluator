@@ -351,6 +351,7 @@ mod tests {
             dropped_events: 0,
             gaps: Vec::new(),
             v1_projection: None,
+            non_projectable_reason: None,
         }
     }
 

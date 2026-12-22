@@ -54,6 +54,10 @@ pub(crate) enum Outcome {
         allow_first_run: bool,
     },
     BundleVerified(VerifyReport),
+    BundleScored {
+        scorecard: Scorecard,
+        run: RunId,
+    },
 }
 
 impl Outcome {
@@ -68,6 +72,7 @@ impl Outcome {
             Self::Scored { .. } => "score",
             Self::Compared { .. } => "compare",
             Self::BundleVerified(_) => "verify-bundle",
+            Self::BundleScored { .. } => "score-bundle",
         }
     }
 
@@ -87,7 +92,9 @@ impl Outcome {
             Self::Versioned => Status::Ok,
             Self::Pinned { .. } | Self::Approved { .. } | Self::Demoted { .. } => Status::Ok,
             Self::Listed { .. } => Status::Ok,
-            Self::Scored { scorecard, .. } => scored_status(scorecard),
+            Self::Scored { scorecard, .. } | Self::BundleScored { scorecard, .. } => {
+                scored_status(scorecard)
+            }
             Self::Compared {
                 report,
                 candidate,
@@ -158,24 +165,9 @@ impl Outcome {
                 scorecard,
                 run,
                 saved,
-            } => {
-                object.boolean("passed", scorecard.passed())?;
-                object.number("evaluated_checks", scorecard.evaluated_checks() as u64)?;
-                object.number("passed_checks", scorecard.passed_checks() as u64)?;
-                object.number("failed_checks", scorecard.failed_checks() as u64)?;
-                object.text("run", &run.to_string())?;
-                object.optional_text("saved", saved.as_deref())?;
-                object.objects("scores", scorecard.cases(), |item, case| {
-                    item.text("pin", &case.pin_id().to_string())?;
-                    item.text("case", &case.case_id().to_string())?;
-                    item.boolean("passed", case.passed())?;
-                    item.object("checks", |checks| {
-                        for check in case.checks() {
-                            checks.text(kind_name(check.kind()), outcome_name(check.outcome()))?;
-                        }
-                        Ok(())
-                    })
-                })?;
+            } => write_scored_json(&mut object, scorecard, *run, saved.as_deref())?,
+            Self::BundleScored { scorecard, run } => {
+                write_scored_json(&mut object, scorecard, *run, None)?
             }
             Self::Compared {
                 report,
@@ -264,7 +256,9 @@ impl Outcome {
                 err,
                 "approved {pin}\n  it replaced {previous} as this case's approved pin"
             ),
-            Self::Scored { scorecard, .. } if status == Status::CheckFailed => {
+            Self::Scored { scorecard, .. } | Self::BundleScored { scorecard, .. }
+                if status == Status::CheckFailed =>
+            {
                 writeln!(err, "a stated requirement failed")?;
                 for case in scorecard.cases() {
                     let missed: Vec<&str> = case
@@ -285,11 +279,15 @@ impl Outcome {
                 }
                 Ok(())
             }
-            Self::Scored { scorecard, .. } if status == Status::NoEvidence => writeln!(
-                err,
-                "no evidence: {} scored pins judged nothing, so there is nothing to open a gate on",
-                scorecard.cases().len()
-            ),
+            Self::Scored { scorecard, .. } | Self::BundleScored { scorecard, .. }
+                if status == Status::NoEvidence =>
+            {
+                writeln!(
+                    err,
+                    "no evidence: {} scored pins judged nothing, so there is nothing to open a gate on",
+                    scorecard.cases().len()
+                )
+            }
             Self::Compared {
                 report,
                 candidate,
@@ -372,6 +370,31 @@ impl Outcome {
             _ => Ok(()),
         }
     }
+}
+
+fn write_scored_json(
+    object: &mut Object<'_>,
+    scorecard: &Scorecard,
+    run: RunId,
+    saved: Option<&str>,
+) -> io::Result<()> {
+    object.boolean("passed", scorecard.passed())?;
+    object.number("evaluated_checks", scorecard.evaluated_checks() as u64)?;
+    object.number("passed_checks", scorecard.passed_checks() as u64)?;
+    object.number("failed_checks", scorecard.failed_checks() as u64)?;
+    object.text("run", &run.to_string())?;
+    object.optional_text("saved", saved)?;
+    object.objects("scores", scorecard.cases(), |item, case| {
+        item.text("pin", &case.pin_id().to_string())?;
+        item.text("case", &case.case_id().to_string())?;
+        item.boolean("passed", case.passed())?;
+        item.object("checks", |checks| {
+            for check in case.checks() {
+                checks.text(kind_name(check.kind()), outcome_name(check.outcome()))?;
+            }
+            Ok(())
+        })
+    })
 }
 
 fn write_locator(loc: &mut Object<'_>, locator: &ErrorLocator) -> io::Result<()> {
@@ -546,6 +569,8 @@ handed to it, so there is no flag that starts one.
   hertz compare  [--store DIR] --candidate NAME --baseline NAME
                  [--allow-first-run]
   hertz verify-bundle --bundle DIR --materials DIR
+  hertz score-bundle  --bundle DIR --materials DIR [--store DIR]
+                      --scenario ID --repeat ID
   hertz version  (also --version, -V)
 
 --store defaults to .hertz. Repeated --fact, --tool and --step accumulate in
