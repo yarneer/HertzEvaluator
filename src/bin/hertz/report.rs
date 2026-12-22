@@ -222,6 +222,15 @@ impl Outcome {
                     item.text("repeat_id", &key.repeat_id)
                 })?;
                 object.strings("reasons", &report.reasons)?;
+                object.objects("errors", &report.errors, |item, err| {
+                    item.text("code", err.code.as_str())?;
+                    item.object("locator", |loc| {
+                        loc.text("path", &err.locator.path)?;
+                        loc.optional_number("line", err.locator.line.map(|n| n as u64))?;
+                        loc.optional_text("field", err.locator.field.as_deref())
+                    })?;
+                    item.text("message", &err.message)
+                })?;
                 object.text("disclaimer", &report.disclaimer)?;
             }
         }

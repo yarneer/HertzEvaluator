@@ -1,0 +1,8 @@
+{
+  "scenarios": [
+    {
+      "scenario_id": "e1-01-synthetic-scenario",
+      "prompt": "Synthetic offline verification fixture."
+    }
+  ]
+}

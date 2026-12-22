@@ -9,16 +9,137 @@ pub const FORMAT_VERSION: &str = "hertz-eval-bundle-v1";
 /// Explicit disclaimer included in every [`VerifyReport`].
 pub const EVIDENCE_DISCLAIMER: &str = "Bundle verification checks evidence completeness and structural integrity only; it is not a business pass verdict.";
 
+/// Stable error classification for `invalid` bundle verification reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BundleErrorCode {
+    PathTraversal,
+    SymlinkRejected,
+    NonRegularFile,
+    UndeclaredFile,
+    MissingFile,
+    DuplicateManifestEntry,
+    DigestMismatch,
+    LengthMismatch,
+    InvalidUtf8,
+    MalformedJson,
+    DuplicateJsonKey,
+    UnknownField,
+    SchemaViolation,
+}
+
+impl BundleErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PathTraversal => "path_traversal",
+            Self::SymlinkRejected => "symlink_rejected",
+            Self::NonRegularFile => "non_regular_file",
+            Self::UndeclaredFile => "undeclared_file",
+            Self::MissingFile => "missing_file",
+            Self::DuplicateManifestEntry => "duplicate_manifest_entry",
+            Self::DigestMismatch => "digest_mismatch",
+            Self::LengthMismatch => "length_mismatch",
+            Self::InvalidUtf8 => "invalid_utf8",
+            Self::MalformedJson => "malformed_json",
+            Self::DuplicateJsonKey => "duplicate_json_key",
+            Self::UnknownField => "unknown_field",
+            Self::SchemaViolation => "schema_violation",
+        }
+    }
+}
+
+/// Structural locator for a bundle verification error (never contains raw payloads).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ErrorLocator {
+    pub path: String,
+    pub line: Option<usize>,
+    pub field: Option<String>,
+}
+
+impl ErrorLocator {
+    pub fn file(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            line: None,
+            field: None,
+        }
+    }
+
+    pub fn with_line(mut self, line: usize) -> Self {
+        self.line = Some(line);
+        self
+    }
+
+    pub fn with_field(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
+    }
+}
+
+impl fmt::Display for ErrorLocator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.path)?;
+        if let Some(line) = self.line {
+            write!(f, ":{line}")?;
+        }
+        if let Some(field) = &self.field {
+            write!(f, " ({field})")?;
+        }
+        Ok(())
+    }
+}
+
+/// Structured bundle verification failure without sensitive payload echo.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundleError {
+    pub code: BundleErrorCode,
+    pub locator: ErrorLocator,
+    pub message: String,
+}
+
+impl BundleError {
+    pub fn new(code: BundleErrorCode, locator: ErrorLocator, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            locator,
+            message: message.into(),
+        }
+    }
+
+    pub fn format_reason(&self) -> String {
+        format!("[{}] {}: {}", self.code.as_str(), self.locator, self.message)
+    }
+}
+
+/// Classification of a schema validation failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SchemaErrorKind {
+    UnknownField,
+    Violation,
+}
+
 /// Error returned when a parsed JSON value violates the `hertz-eval-bundle-v1` schema.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SchemaError {
+    pub kind: SchemaErrorKind,
+    pub field: Option<String>,
     pub message: String,
 }
 
 impl SchemaError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
+            kind: SchemaErrorKind::Violation,
+            field: None,
             message: message.into(),
+        }
+    }
+
+    pub(crate) fn unknown_field(field: impl Into<String>, ctx: &str) -> Self {
+        let field = field.into();
+        Self {
+            kind: SchemaErrorKind::UnknownField,
+            field: Some(field.clone()),
+            message: format!("{ctx} contains unknown field `{field}`"),
         }
     }
 }
@@ -41,6 +162,7 @@ pub struct SampleKey {
 impl SampleKey {
     pub fn from_value(value: &Value, ctx: &str) -> Result<Self, SchemaError> {
         let obj = req_object(value, ctx)?;
+        reject_unknown_fields(obj, &["scenario_id", "repeat_id"], ctx)?;
         Ok(Self {
             scenario_id: req_nonempty_str(obj, "scenario_id", ctx)?,
             repeat_id: req_nonempty_str(obj, "repeat_id", ctx)?,
@@ -71,8 +193,20 @@ impl CapabilityState {
         let obj = req_object(value, ctx)?;
         let enabled = req_bool(obj, "enabled", ctx)?;
         if !enabled {
+            reject_unknown_fields(obj, &["enabled"], ctx)?;
             return Ok(Self::Disabled);
         }
+        reject_unknown_fields(
+            obj,
+            &[
+                "enabled",
+                "deployment",
+                "service_id",
+                "model",
+                "adapter_version",
+            ],
+            ctx,
+        )?;
         let deployment = req_nonempty_str(obj, "deployment", ctx)?;
         if !matches!(deployment.as_str(), "local" | "cloud" | "hybrid") {
             return Err(SchemaError::new(format!(
@@ -98,6 +232,7 @@ pub struct CapabilityDecl {
 impl CapabilityDecl {
     pub fn from_value(value: &Value) -> Result<Self, SchemaError> {
         let obj = req_object(value, "capabilities")?;
+        reject_unknown_fields(obj, &["embedding", "decision"], "capabilities")?;
         let embedding = obj
             .get("embedding")
             .ok_or_else(|| SchemaError::new("capabilities missing `embedding`"))?;
@@ -122,6 +257,7 @@ pub struct ManifestFile {
 impl ManifestFile {
     pub fn from_value(value: &Value, ctx: &str) -> Result<Self, SchemaError> {
         let obj = req_object(value, ctx)?;
+        reject_unknown_fields(obj, &["path", "bytes", "sha256"], ctx)?;
         let path = req_nonempty_str(obj, "path", ctx)?;
         let bytes = req_u64(obj, "bytes", ctx)?;
         let sha256 = req_sha256(obj, "sha256", ctx)?;
@@ -148,6 +284,19 @@ pub struct BundleManifest {
 impl BundleManifest {
     pub fn from_value(value: &Value) -> Result<Self, SchemaError> {
         let obj = req_object(value, "manifest")?;
+        reject_unknown_fields(
+            obj,
+            &[
+                "format",
+                "experiment_id",
+                "preregistered_ref",
+                "preregistered_sha256",
+                "config_id",
+                "env_id",
+                "files",
+            ],
+            "manifest",
+        )?;
         let format = req_nonempty_str(obj, "format", "manifest")?;
         let experiment_id = req_nonempty_str(obj, "experiment_id", "manifest")?;
         let preregistered_ref = req_nonempty_str(obj, "preregistered_ref", "manifest")?;
@@ -185,6 +334,7 @@ pub struct PreregisteredSample {
 impl PreregisteredSample {
     pub fn from_value(value: &Value, ctx: &str) -> Result<Self, SchemaError> {
         let obj = req_object(value, ctx)?;
+        reject_unknown_fields(obj, &["sample_key", "task_id", "pin_id"], ctx)?;
         let key_val = obj
             .get("sample_key")
             .ok_or_else(|| SchemaError::new(format!("{ctx} missing `sample_key`")))?;
@@ -206,6 +356,11 @@ pub struct PreregisteredSet {
 impl PreregisteredSet {
     pub fn from_value(value: &Value) -> Result<Self, SchemaError> {
         let obj = req_object(value, "preregistered")?;
+        reject_unknown_fields(
+            obj,
+            &["input_snapshot_id", "expected_samples"],
+            "preregistered",
+        )?;
         let input_snapshot_id = req_nonempty_str(obj, "input_snapshot_id", "preregistered")?;
         let samples_arr = req_array(obj, "expected_samples", "preregistered")?;
         let mut expected_samples = Vec::with_capacity(samples_arr.len());
@@ -234,6 +389,7 @@ pub struct OptionalV1Projection {
 impl OptionalV1Projection {
     pub fn from_value(value: &Value, ctx: &str) -> Result<Self, SchemaError> {
         let obj = req_object(value, ctx)?;
+        reject_unknown_fields(obj, &["output", "tools", "steps", "elapsed_ms"], ctx)?;
         Ok(Self {
             output: req_str(obj, "output", ctx)?,
             tools: req_string_vec(obj, "tools", ctx)?,
@@ -257,6 +413,18 @@ pub struct RunRecord {
 impl RunRecord {
     pub fn from_value(value: &Value, ctx: &str) -> Result<Self, SchemaError> {
         let obj = req_object(value, ctx)?;
+        reject_unknown_fields(
+            obj,
+            &[
+                "sample_key",
+                "task_id",
+                "pin_id",
+                "status",
+                "duration_ms",
+                "v1_projection",
+            ],
+            ctx,
+        )?;
         let key_val = obj
             .get("sample_key")
             .ok_or_else(|| SchemaError::new(format!("{ctx} missing `sample_key`")))?;
@@ -331,6 +499,7 @@ pub struct EventRecord {
 impl EventRecord {
     pub fn from_value(value: &Value, ctx: &str) -> Result<Self, SchemaError> {
         let obj = req_object(value, ctx)?;
+        reject_unknown_fields(obj, &["sample_key", "event_type", "timestamp_ms", "tool"], ctx)?;
         let key_val = obj
             .get("sample_key")
             .ok_or_else(|| SchemaError::new(format!("{ctx} missing `sample_key`")))?;
@@ -372,7 +541,89 @@ pub struct VerifyReport {
     pub missing: Vec<SampleKey>,
     pub pending: Vec<SampleKey>,
     pub reasons: Vec<String>,
+    pub errors: Vec<BundleError>,
     pub disclaimer: String,
+}
+
+/// Validates auxiliary material JSON files (`inputs.json`, `labels.json`,
+/// `policy.json`, `pins.json`) for object shape, typed fields, and unknown keys.
+pub fn validate_material_json(name: &str, value: &Value) -> Result<(), SchemaError> {
+    let obj = req_object(value, name)?;
+    match name {
+        "inputs.json" => {
+            reject_unknown_fields(obj, &["scenarios"], name)?;
+            if let Some(scenarios) = obj.get("scenarios") {
+                let items = scenarios.as_array().ok_or_else(|| {
+                    SchemaError::new(format!("{name}.scenarios must be an array"))
+                })?;
+                for (idx, item) in items.iter().enumerate() {
+                    let ctx = format!("{name}.scenarios[{idx}]");
+                    let item_obj = req_object(item, &ctx)?;
+                    reject_unknown_fields(item_obj, &["scenario_id", "prompt"], &ctx)?;
+                    req_nonempty_str(item_obj, "scenario_id", &ctx)?;
+                    req_str(item_obj, "prompt", &ctx)?;
+                }
+            }
+        }
+        "labels.json" => {
+            reject_unknown_fields(obj, &["labels"], name)?;
+            if let Some(labels) = obj.get("labels") {
+                let map = req_object(labels, &format!("{name}.labels"))?;
+                for (k, v) in map {
+                    if v.as_str().is_none() {
+                        return Err(SchemaError::new(format!(
+                            "{name}.labels.{k} must be a string"
+                        )));
+                    }
+                }
+            }
+        }
+        "pins.json" => {
+            reject_unknown_fields(obj, &["pins"], name)?;
+            if let Some(pins) = obj.get("pins") {
+                let items = pins
+                    .as_array()
+                    .ok_or_else(|| SchemaError::new(format!("{name}.pins must be an array")))?;
+                for (idx, item) in items.iter().enumerate() {
+                    let ctx = format!("{name}.pins[{idx}]");
+                    let item_obj = req_object(item, &ctx)?;
+                    reject_unknown_fields(item_obj, &["pin_id", "description"], &ctx)?;
+                    req_nonempty_str(item_obj, "pin_id", &ctx)?;
+                    if let Some(desc) = item_obj.get("description") {
+                        if desc.as_str().is_none() {
+                            return Err(SchemaError::new(format!(
+                                "{ctx}.description must be a string"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        "policy.json" => {
+            reject_unknown_fields(obj, &["policy_id", "offline_only"], name)?;
+            if obj.contains_key("policy_id") {
+                req_nonempty_str(obj, "policy_id", name)?;
+            }
+            if obj.contains_key("offline_only") {
+                req_bool(obj, "offline_only", name)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn reject_unknown_fields(
+    obj: &BTreeMap<String, Value>,
+    allowed: &[&str],
+    ctx: &str,
+) -> Result<(), SchemaError> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(SchemaError::unknown_field(key, ctx));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn is_valid_sha256_hex(s: &str) -> bool {
