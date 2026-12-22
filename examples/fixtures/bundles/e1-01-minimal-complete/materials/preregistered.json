@@ -1,0 +1,13 @@
+{
+  "input_snapshot_id": "snapshot-e1-01-synthetic",
+  "expected_samples": [
+    {
+      "sample_key": {
+        "scenario_id": "e1-01-synthetic-scenario",
+        "repeat_id": "repeat-1"
+      },
+      "task_id": "task-e1-01-001",
+      "pin_id": "pin-v1-sha256:0000000000000000000000000000000000000000000000000000000000000001"
+    }
+  ]
+}

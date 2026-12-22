@@ -6,6 +6,7 @@ use crate::{
     status::Status,
 };
 use hertz_evaluator::{
+    bundle::{BundleStatus, VerifyReport},
     Approval, Case, CaseId, CaseStore, CheckKind, CheckOutcome, ComparisonOutcome,
     ComparisonReport, FileStore, Incomparability, Pin, PinId, PinStore, RunId, Scorecard,
 };
@@ -52,6 +53,7 @@ pub(crate) enum Outcome {
         baseline: Option<Scorecard>,
         allow_first_run: bool,
     },
+    BundleVerified(VerifyReport),
 }
 
 impl Outcome {
@@ -65,6 +67,7 @@ impl Outcome {
             Self::Listed { .. } => "list",
             Self::Scored { .. } => "score",
             Self::Compared { .. } => "compare",
+            Self::BundleVerified(_) => "verify-bundle",
         }
     }
 
@@ -91,6 +94,11 @@ impl Outcome {
                 allow_first_run,
                 ..
             } => compared_status(report, candidate, *allow_first_run),
+            Self::BundleVerified(report) => match report.status {
+                BundleStatus::Complete => Status::BundleComplete,
+                BundleStatus::Incomplete => Status::BundleIncomplete,
+                BundleStatus::Invalid => Status::BundleInvalid,
+            },
         }
     }
 
@@ -200,6 +208,21 @@ impl Outcome {
                 };
                 object.strings("baseline_only", &baseline_only)?;
                 object.strings("candidate_only", &candidate_only)?;
+            }
+            Self::BundleVerified(report) => {
+                object.text("bundle_format", &report.format)?;
+                object.number("expected", report.expected as u64)?;
+                object.number("actual", report.actual as u64)?;
+                object.objects("missing", &report.missing, |item, key| {
+                    item.text("scenario_id", &key.scenario_id)?;
+                    item.text("repeat_id", &key.repeat_id)
+                })?;
+                object.objects("pending", &report.pending, |item, key| {
+                    item.text("scenario_id", &key.scenario_id)?;
+                    item.text("repeat_id", &key.repeat_id)
+                })?;
+                object.strings("reasons", &report.reasons)?;
+                object.text("disclaimer", &report.disclaimer)?;
             }
         }
         object.finish()
@@ -327,6 +350,15 @@ impl Outcome {
                 ),
                 _ => Ok(()),
             },
+            Self::BundleVerified(report)
+                if matches!(status, Status::BundleIncomplete | Status::BundleInvalid) =>
+            {
+                writeln!(err, "bundle verification {}", status.name())?;
+                for reason in &report.reasons {
+                    writeln!(err, "  {reason}")?;
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -487,6 +519,7 @@ handed to it, so there is no flag that starts one.
   hertz score    [--store DIR] --run FILE [--save NAME] [--pin ID]...
   hertz compare  [--store DIR] --candidate NAME --baseline NAME
                  [--allow-first-run]
+  hertz verify-bundle --bundle DIR --materials DIR
   hertz version  (also --version, -V)
 
 --store defaults to .hertz. Repeated --fact, --tool and --step accumulate in
