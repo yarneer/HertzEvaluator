@@ -170,6 +170,7 @@
 //! command line still keeps those bytes. `hertz score --run baseline.run --save
 //! baseline` stays the supported path.
 
+pub mod bundle;
 mod case;
 mod compare;
 mod encoding;

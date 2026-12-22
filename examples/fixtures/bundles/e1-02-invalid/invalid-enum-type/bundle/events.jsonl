@@ -1,0 +1,4 @@
+{"sample_key":{"scenario_id":"e1-01-synthetic-scenario","repeat_id":"repeat-1"},"event_type":"run_start","timestamp_ms":0}
+{"sample_key": {"scenario_id": "e1-01-synthetic-scenario", "repeat_id": "repeat-1"}, "event_type": "bogus_event", "timestamp_ms": 10, "tool": "search"}
+{"sample_key":{"scenario_id":"e1-01-synthetic-scenario","repeat_id":"repeat-1"},"event_type":"tool_execution_end","timestamp_ms":35,"tool":"search"}
+{"sample_key":{"scenario_id":"e1-01-synthetic-scenario","repeat_id":"repeat-1"},"event_type":"run_end","timestamp_ms":42}

@@ -21,8 +21,8 @@ mod status;
 
 use args::{Command, Failure, Suite};
 use hertz_evaluator::{
-    compare_scorecards, score_run, CaseStore, FileStore, Pin, PinPromotion, PinStore, RunStore,
-    Scorecard, ScorecardStore, StoreError,
+    bundle::verify_bundle, compare_scorecards, score_run, CaseStore, FileStore, Pin, PinPromotion,
+    PinStore, RunStore, Scorecard, ScorecardStore, StoreError,
 };
 use json::Object;
 use report::{Listing, Outcome};
@@ -206,6 +206,11 @@ fn execute(
                     allow_first_run,
                 },
             ))
+        }
+
+        Command::VerifyBundle { bundle, materials } => {
+            let report = verify_bundle(&bundle, &materials);
+            Ok((None, Outcome::BundleVerified(report)))
         }
     }
 }
