@@ -6,7 +6,7 @@
 //! invocation, and it is reported before the store is opened and locked.
 
 use crate::{decode, status::Status};
-use hertz_evaluator::{Case, PinId, RecordedRun, StoreError};
+use hertz_evaluator::{bundle::SampleKey, Case, PinId, RecordedRun, StoreError};
 use std::{ffi::OsString, fmt, fs, path::PathBuf, str::FromStr, time::Duration};
 
 /// Where a store lives when `--store` does not say.
@@ -54,6 +54,13 @@ pub(crate) enum Command {
     VerifyBundle {
         bundle: PathBuf,
         materials: PathBuf,
+    },
+    /// Verify a bundle and score one projectable sample against an isolated store.
+    ScoreBundle {
+        bundle: PathBuf,
+        materials: PathBuf,
+        store: PathBuf,
+        sample: SampleKey,
     },
 }
 
@@ -133,8 +140,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         Some("score") => score(&mut args),
         Some("compare") => compare(&mut args),
         Some("verify-bundle") => verify_bundle(&mut args),
+        Some("score-bundle") => score_bundle(&mut args),
         _ => Err(Failure::Usage(format!(
-            "`{}` is not a hertz command. They are pin, approve, demote, list, score, compare, verify-bundle",
+            "`{}` is not a hertz command. They are pin, approve, demote, list, score, compare, verify-bundle, score-bundle",
             shown(&subcommand)
         ))),
     }
@@ -279,6 +287,49 @@ fn verify_bundle(args: &mut Args) -> Result<Command, Failure> {
             .ok_or_else(|| Failure::Usage("verify-bundle needs --bundle <dir>".to_owned()))?,
         materials: materials
             .ok_or_else(|| Failure::Usage("verify-bundle needs --materials <dir>".to_owned()))?,
+    })
+}
+
+fn score_bundle(args: &mut Args) -> Result<Command, Failure> {
+    let mut bundle = None;
+    let mut materials = None;
+    let mut store = None;
+    let mut scenario = None;
+    let mut repeat = None;
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--bundle") => once(&mut bundle, args.path("--bundle")?, "--bundle")?,
+            Some("--materials") => once(&mut materials, args.path("--materials")?, "--materials")?,
+            Some("--store") => once(&mut store, args.path("--store")?, "--store")?,
+            Some("--scenario") => once(&mut scenario, args.text("--scenario")?, "--scenario")?,
+            Some("--repeat") => once(&mut repeat, args.text("--repeat")?, "--repeat")?,
+            _ => return Err(unexpected("score-bundle", &flag)),
+        }
+    }
+    let scenario_id =
+        scenario.ok_or_else(|| Failure::Usage("score-bundle needs --scenario <id>".to_owned()))?;
+    let repeat_id =
+        repeat.ok_or_else(|| Failure::Usage("score-bundle needs --repeat <id>".to_owned()))?;
+    if scenario_id.is_empty() {
+        return Err(Failure::Usage(
+            "score-bundle --scenario must not be empty".to_owned(),
+        ));
+    }
+    if repeat_id.is_empty() {
+        return Err(Failure::Usage(
+            "score-bundle --repeat must not be empty".to_owned(),
+        ));
+    }
+    Ok(Command::ScoreBundle {
+        bundle: bundle
+            .ok_or_else(|| Failure::Usage("score-bundle needs --bundle <dir>".to_owned()))?,
+        materials: materials
+            .ok_or_else(|| Failure::Usage("score-bundle needs --materials <dir>".to_owned()))?,
+        store: store.unwrap_or_else(default_store),
+        sample: SampleKey {
+            scenario_id,
+            repeat_id,
+        },
     })
 }
 

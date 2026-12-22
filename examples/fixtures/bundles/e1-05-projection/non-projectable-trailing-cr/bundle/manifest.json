@@ -1,0 +1,25 @@
+{
+  "format": "hertz-eval-bundle-v1",
+  "experiment_id": "exp-e1-05-non-projectable-trailing-cr",
+  "preregistered_ref": "preregistered.json",
+  "preregistered_sha256": "1e971bf58d7a005ec7c4283350f6e84b384af6800b88591400527040ec46c28b",
+  "config_id": "cfg-e1-05",
+  "env_id": "env-e1-05",
+  "files": [
+    {
+      "path": "capabilities.json",
+      "bytes": 88,
+      "sha256": "bfd942cbef5772c4c840614c3e8b8ed8b1945dd5100a9c675bb7914d6c7fb1ab"
+    },
+    {
+      "path": "runs.jsonl",
+      "bytes": 432,
+      "sha256": "1bf1ac0c7786e7fc2575db19b975d537a27920eb0274d52d230862b63e4f060b"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 267,
+      "sha256": "95dca48a980b6cfb1460b42326ea7b834936772aa48c808cfd67451e7b2fa932"
+    }
+  ]
+}

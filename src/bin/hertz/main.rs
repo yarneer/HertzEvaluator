@@ -21,8 +21,9 @@ mod status;
 
 use args::{Command, Failure, Suite};
 use hertz_evaluator::{
-    bundle::verify_bundle, compare_scorecards, score_run, CaseStore, FileStore, Pin, PinPromotion,
-    PinStore, RunStore, Scorecard, ScorecardStore, StoreError,
+    bundle::{extract_projectable_sample, verify_bundle, BundleStatus, ExtractRunError},
+    compare_scorecards, score_run, CaseStore, FileStore, Pin, PinPromotion, PinStore, RunStore,
+    Scorecard, ScorecardStore, StoreError,
 };
 use json::Object;
 use report::{Listing, Outcome};
@@ -211,6 +212,36 @@ fn execute(
         Command::VerifyBundle { bundle, materials } => {
             let report = verify_bundle(&bundle, &materials);
             Ok((None, Outcome::BundleVerified(report)))
+        }
+
+        Command::ScoreBundle {
+            bundle,
+            materials,
+            store,
+            sample,
+        } => {
+            let report = verify_bundle(&bundle, &materials);
+            if report.status != BundleStatus::Complete {
+                return Ok((None, Outcome::BundleVerified(report)));
+            }
+            let (run, pin_id) = extract_projectable_sample(&bundle, &materials, &sample)
+                .map_err(|err| match err {
+                    ExtractRunError::SampleNotFound(_) => Failure::NoInput(err.to_string()),
+                    ExtractRunError::PinMismatch(_)
+                    | ExtractRunError::NonProjectable(_)
+                    | ExtractRunError::Bundle(_) => Failure::Data(err.to_string()),
+                })?;
+            let store = open(&store)?;
+            let pinned = store.load_pinned(&pin_id).map_err(Failure::Store)?;
+            let scorecard = score_run(&run, &[pinned], None);
+            let run_id = run.id();
+            Ok((
+                Some(store),
+                Outcome::BundleScored {
+                    scorecard,
+                    run: run_id,
+                },
+            ))
         }
     }
 }
