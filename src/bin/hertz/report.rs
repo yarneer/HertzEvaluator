@@ -6,7 +6,7 @@ use crate::{
     status::Status,
 };
 use hertz_evaluator::{
-    bundle::{BundleStatus, VerifyReport},
+    bundle::{BundleStatus, ErrorLocator, VerifyReport},
     Approval, Case, CaseId, CaseStore, CheckKind, CheckOutcome, ComparisonOutcome,
     ComparisonReport, FileStore, Incomparability, Pin, PinId, PinStore, RunId, Scorecard,
 };
@@ -222,13 +222,14 @@ impl Outcome {
                     item.text("repeat_id", &key.repeat_id)
                 })?;
                 object.strings("reasons", &report.reasons)?;
+                object.objects("findings", &report.findings, |item, finding| {
+                    item.text("kind", &finding.kind)?;
+                    item.object("locator", |loc| write_locator(loc, &finding.locator))?;
+                    item.text("message", &finding.message)
+                })?;
                 object.objects("errors", &report.errors, |item, err| {
                     item.text("code", err.code.as_str())?;
-                    item.object("locator", |loc| {
-                        loc.text("path", &err.locator.path)?;
-                        loc.optional_number("line", err.locator.line.map(|n| n as u64))?;
-                        loc.optional_text("field", err.locator.field.as_deref())
-                    })?;
+                    item.object("locator", |loc| write_locator(loc, &err.locator))?;
                     item.text("message", &err.message)
                 })?;
                 object.text("disclaimer", &report.disclaimer)?;
@@ -371,6 +372,22 @@ impl Outcome {
             _ => Ok(()),
         }
     }
+}
+
+fn write_locator(loc: &mut Object<'_>, locator: &ErrorLocator) -> io::Result<()> {
+    loc.text("path", &locator.path)?;
+    loc.optional_number("line", locator.line.map(|n| n as u64))?;
+    loc.optional_text("field", locator.field.as_deref())?;
+    match &locator.sample_key {
+        Some(key) => loc.object("sample_key", |sk| {
+            sk.text("scenario_id", &key.scenario_id)?;
+            sk.text("repeat_id", &key.repeat_id)
+        })?,
+        None => loc.null("sample_key")?,
+    }
+    loc.optional_text("attempt_id", locator.attempt_id.as_deref())?;
+    loc.optional_text("tool_call_id", locator.tool_call_id.as_deref())?;
+    loc.optional_number("seq", locator.seq)
 }
 
 /// A scored run's status.

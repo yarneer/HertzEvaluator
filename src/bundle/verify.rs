@@ -7,17 +7,15 @@
 use super::{
     fs::{collect_bundle_files, read_regular_file, validate_relative_path},
     json::{parse_bytes, parse_jsonl_bytes, JsonError, JsonErrorKind, Value},
+    reconcile::{invalid_report, reconcile},
     schema::{
-        validate_material_json, BundleError, BundleErrorCode, BundleManifest, BundleStatus,
-        CapabilityDecl, ErrorLocator, EventKind, EventRecord, PreregisteredSet, RunRecord,
-        SampleKey, SchemaError, SchemaErrorKind, VerifyReport, EVIDENCE_DISCLAIMER, FORMAT_VERSION,
+        validate_material_json, BundleError, BundleErrorCode, BundleManifest, CapabilityDecl,
+        ErrorLocator, EventRecord, PreregisteredSet, RunRecord, SchemaError, SchemaErrorKind,
+        VerifyReport, FORMAT_VERSION,
     },
 };
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::{collections::BTreeSet, path::Path};
 
 const REQUIRED_MATERIALS: [&str; 4] = ["inputs.json", "labels.json", "policy.json", "pins.json"];
 
@@ -235,163 +233,6 @@ fn parse_events(values: &[Value], errors: &mut Vec<BundleError>) -> Vec<EventRec
         }
     }
     out
-}
-
-fn reconcile(
-    preregistered: &PreregisteredSet,
-    runs: &[RunRecord],
-    events: &[EventRecord],
-) -> VerifyReport {
-    let mut errors = Vec::new();
-    let mut expected_map = BTreeMap::new();
-    for sample in &preregistered.expected_samples {
-        if expected_map
-            .insert(sample.sample_key.clone(), sample)
-            .is_some()
-        {
-            errors.push(BundleError::new(
-                BundleErrorCode::SchemaViolation,
-                ErrorLocator::file("preregistered.json").with_field("expected_samples"),
-                format!(
-                    "duplicate expected sample `{}` in preregistered.json",
-                    sample.sample_key
-                ),
-            ));
-        }
-    }
-
-    let mut run_map = BTreeMap::new();
-    for (idx, run) in runs.iter().enumerate() {
-        let line = idx + 1;
-        if !expected_map.contains_key(&run.sample_key) {
-            errors.push(BundleError::new(
-                BundleErrorCode::SchemaViolation,
-                ErrorLocator::file("runs.jsonl").with_line(line),
-                format!("unexpected sample `{}` in runs.jsonl", run.sample_key),
-            ));
-            continue;
-        }
-        if run_map.insert(run.sample_key.clone(), run).is_some() {
-            errors.push(BundleError::new(
-                BundleErrorCode::SchemaViolation,
-                ErrorLocator::file("runs.jsonl").with_line(line),
-                format!("duplicate sample `{}` in runs.jsonl", run.sample_key),
-            ));
-        }
-    }
-
-    let mut event_flags: BTreeMap<SampleKey, (bool, bool)> = BTreeMap::new();
-    for (idx, event) in events.iter().enumerate() {
-        let line = idx + 1;
-        if !expected_map.contains_key(&event.sample_key) {
-            errors.push(BundleError::new(
-                BundleErrorCode::SchemaViolation,
-                ErrorLocator::file("events.jsonl").with_line(line),
-                format!("unexpected sample `{}` in events.jsonl", event.sample_key),
-            ));
-            continue;
-        }
-        let entry = event_flags.entry(event.sample_key.clone()).or_default();
-        match event.event_type {
-            EventKind::RunStart => entry.0 = true,
-            EventKind::RunEnd => entry.1 = true,
-            _ => {}
-        }
-    }
-
-    if !errors.is_empty() {
-        return invalid_report(expected_map.len(), 0, errors);
-    }
-
-    let expected = expected_map.len();
-    let mut actual = 0;
-    let mut missing = Vec::new();
-    let mut pending = Vec::new();
-
-    for (key, spec) in &expected_map {
-        let Some(run) = run_map.get(key) else {
-            missing.push(key.clone());
-            continue;
-        };
-        if run.task_id != spec.task_id || run.pin_id != spec.pin_id {
-            errors.push(BundleError::new(
-                BundleErrorCode::SchemaViolation,
-                ErrorLocator::file("runs.jsonl"),
-                format!("sample `{key}` task_id/pin_id mismatch against preregistered.json"),
-            ));
-            continue;
-        }
-        if run.status == "pending" {
-            pending.push(key.clone());
-            continue;
-        }
-        let (has_start, has_end) = event_flags.get(key).copied().unwrap_or((false, false));
-        if !has_start || !has_end {
-            errors.push(BundleError::new(
-                BundleErrorCode::SchemaViolation,
-                ErrorLocator::file("events.jsonl"),
-                format!(
-                    "sample `{key}` with status `{}` is missing run_start or run_end event",
-                    run.status
-                ),
-            ));
-            continue;
-        }
-        if run.status == "completed" {
-            actual += 1;
-        } else {
-            errors.push(BundleError::new(
-                BundleErrorCode::SchemaViolation,
-                ErrorLocator::file("runs.jsonl"),
-                format!("sample `{key}` ended with status `{}`", run.status),
-            ));
-        }
-    }
-
-    if !errors.is_empty() {
-        return invalid_report(expected, actual, errors);
-    }
-
-    let mut reasons = Vec::new();
-    if !missing.is_empty() {
-        reasons.push(format!("{} expected sample(s) missing from runs.jsonl", missing.len()));
-    }
-    if !pending.is_empty() {
-        reasons.push(format!("{} expected sample(s) still pending", pending.len()));
-    }
-
-    let status = if missing.is_empty() && pending.is_empty() {
-        BundleStatus::Complete
-    } else {
-        BundleStatus::Incomplete
-    };
-
-    VerifyReport {
-        format: FORMAT_VERSION.to_owned(),
-        status,
-        expected,
-        actual,
-        missing,
-        pending,
-        reasons,
-        errors: Vec::new(),
-        disclaimer: EVIDENCE_DISCLAIMER.to_owned(),
-    }
-}
-
-fn invalid_report(expected: usize, actual: usize, errors: Vec<BundleError>) -> VerifyReport {
-    let reasons = errors.iter().map(BundleError::format_reason).collect();
-    VerifyReport {
-        format: FORMAT_VERSION.to_owned(),
-        status: BundleStatus::Invalid,
-        expected,
-        actual,
-        missing: Vec::new(),
-        pending: Vec::new(),
-        reasons,
-        errors,
-        disclaimer: EVIDENCE_DISCLAIMER.to_owned(),
-    }
 }
 
 fn read_json(root: &Path, rel: &Path, label: &str) -> Result<Value, BundleError> {

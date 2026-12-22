@@ -1,0 +1,25 @@
+{
+  "format": "hertz-eval-bundle-v1",
+  "experiment_id": "exp-e1-03-sequence-conflict",
+  "preregistered_ref": "preregistered.json",
+  "preregistered_sha256": "781862a15e9613f1019ea9627de19d7d4e24badfb2efd812601a0cf03618699b",
+  "config_id": "cfg-e1-03",
+  "env_id": "env-e1-03",
+  "files": [
+    {
+      "path": "capabilities.json",
+      "bytes": 60,
+      "sha256": "e52b54507ecc16e15a5d54965136325795fb512121869851d3f0e899f6eb4294"
+    },
+    {
+      "path": "runs.jsonl",
+      "bytes": 231,
+      "sha256": "7ac5252fea69700e4cfcc0e26436f3d091113ef3af13218c12f40dafef0677b8"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 267,
+      "sha256": "8cdfc84aeceba5450b1faeef48cfb6ea53438754a2cfb5fc28154bc7b1362d2a"
+    }
+  ]
+}

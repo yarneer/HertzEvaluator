@@ -1,0 +1,4 @@
+{"sample_key":{"scenario_id":"scen-1","repeat_id":"repeat-1"},"attempt_id":"att-1","seq":1,"event_type":"run_start","timestamp_ms":0}
+{"sample_key":{"scenario_id":"scen-1","repeat_id":"repeat-1"},"attempt_id":"att-1","seq":2,"event_type":"run_end","timestamp_ms":40}
+{"sample_key":{"scenario_id":"scen-1","repeat_id":"repeat-2"},"attempt_id":"att-2","seq":1,"event_type":"run_start","timestamp_ms":0}
+{"sample_key":{"scenario_id":"scen-1","repeat_id":"repeat-2"},"attempt_id":"att-2","seq":2,"event_type":"run_end","timestamp_ms":40}
