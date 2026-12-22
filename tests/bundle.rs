@@ -155,3 +155,96 @@ fn verify_bundle_reports_incomplete_when_sample_is_pending() {
 
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn verify_bundle_rejects_all_e1_02_invalid_fixtures() {
+    let invalid_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("fixtures")
+        .join("bundles")
+        .join("e1-02-invalid");
+    let cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    let cases = [
+        ("deleted-listed-file", r#""code":"missing_file""#, r#""path":"events.jsonl""#),
+        ("one-byte-flip", r#""code":"digest_mismatch""#, r#""path":"runs.jsonl""#),
+        ("swapped-preregistered-digest", r#""code":"digest_mismatch""#, r#""path":"preregistered.json""#),
+        ("duplicate-json-key", r#""code":"duplicate_json_key""#, r#""path":"capabilities.json""#),
+        ("unknown-field", r#""code":"unknown_field""#, r#""path":"runs.jsonl""#),
+        ("invalid-enum-type", r#""code":"schema_violation""#, r#""path":"events.jsonl","line":2"#),
+        ("undeclared-extra-file", r#""code":"undeclared_file""#, r#""path":"notes/extra.txt""#),
+        ("corrupt-and-incomplete", r#""code":"malformed_json""#, r#""path":"events.jsonl","line":2"#),
+    ];
+
+    for (name, expected_code, expected_locator) in cases {
+        let case_dir = invalid_root.join(name);
+        let (code, out, err) = run_verify(
+            &cwd,
+            &case_dir.join("bundle"),
+            &case_dir.join("materials"),
+        );
+        assert_eq!(code, 7, "fixture {name}: {out} {err}");
+        assert!(out.contains(r#""status":"invalid""#), "fixture {name}: {out}");
+        assert!(out.contains(expected_code), "fixture {name}: {out}");
+        assert!(out.contains(expected_locator), "fixture {name}: {out}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_bundle_rejects_symlink_without_echoing_outside_file() {
+    let root = scratch("symlink-cli");
+    let fixture = fixture_dir();
+    let outside_secret = "TOP_SECRET_OUTSIDE_PAYLOAD_DO_NOT_ECHO";
+    let outside = root.join("outside.txt");
+    fs::write(&outside, outside_secret.as_bytes()).unwrap();
+
+    let bundle = root.join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    for file in ["capabilities.json", "runs.jsonl", "events.jsonl", "manifest.json"] {
+        fs::copy(fixture.join("bundle").join(file), bundle.join(file)).unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, bundle.join("leak.txt")).unwrap();
+
+    let (code, out, err) = run_verify(&root, &bundle, &fixture.join("materials"));
+    assert_eq!(code, 7, "{out} {err}");
+    assert!(out.contains(r#""status":"invalid""#), "{out}");
+    assert!(out.contains(r#""code":"symlink_rejected""#), "{out}");
+    assert!(out.contains(r#""path":"leak.txt""#), "{out}");
+    assert!(!out.contains(outside_secret), "stdout echoed secret: {out}");
+    assert!(!err.contains(outside_secret), "stderr echoed secret: {err}");
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn verify_bundle_rejects_path_traversal_without_reading_outside_file() {
+    let root = scratch("traversal-cli");
+    let fixture = fixture_dir();
+    let outside_secret = "TOP_SECRET_TRAVERSAL_PAYLOAD_DO_NOT_ECHO";
+    fs::write(root.join("outside.txt"), outside_secret.as_bytes()).unwrap();
+
+    let bundle = root.join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    for file in ["capabilities.json", "runs.jsonl", "events.jsonl"] {
+        fs::copy(fixture.join("bundle").join(file), bundle.join(file)).unwrap();
+    }
+    let manifest = fs::read_to_string(fixture.join("bundle").join("manifest.json")).unwrap();
+    let traversal_entry = format!(
+        r#"{{"path": "../outside.txt", "bytes": {}, "sha256": "{}"}},"#,
+        outside_secret.len(),
+        sha256_hex(outside_secret.as_bytes())
+    );
+    let bad_manifest = manifest.replace(r#""files": ["#, &format!(r#""files": [{traversal_entry}"#));
+    fs::write(bundle.join("manifest.json"), bad_manifest).unwrap();
+
+    let (code, out, err) = run_verify(&root, &bundle, &fixture.join("materials"));
+    assert_eq!(code, 7, "{out} {err}");
+    assert!(out.contains(r#""status":"invalid""#), "{out}");
+    assert!(out.contains(r#""code":"path_traversal""#), "{out}");
+    assert!(out.contains(r#""path":"../outside.txt""#), "{out}");
+    assert!(!out.contains(outside_secret), "stdout echoed secret: {out}");
+    assert!(!err.contains(outside_secret), "stderr echoed secret: {err}");
+
+    fs::remove_dir_all(&root).unwrap();
+}

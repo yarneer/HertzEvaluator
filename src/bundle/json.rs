@@ -79,19 +79,38 @@ impl Number {
     }
 }
 
+/// Classification of a strict JSON/JSONL parse failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JsonErrorKind {
+    InvalidUtf8,
+    DuplicateKey,
+    TrailingTokens,
+    Syntax,
+}
+
 /// Error returned when parsing strict JSON or JSONL fails.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JsonError {
+    pub kind: JsonErrorKind,
     pub offset: usize,
+    pub line: Option<usize>,
     pub message: String,
 }
 
 impl JsonError {
-    fn new(offset: usize, message: impl Into<String>) -> Self {
+    fn new(kind: JsonErrorKind, offset: usize, message: impl Into<String>) -> Self {
         Self {
+            kind,
             offset,
+            line: None,
             message: message.into(),
         }
+    }
+
+    fn with_line(mut self, line: usize, offset: usize) -> Self {
+        self.line = Some(line);
+        self.offset = offset;
+        self
     }
 }
 
@@ -106,7 +125,7 @@ impl std::error::Error for JsonError {}
 /// Parses a UTF-8 byte slice as a single strict RFC 8259 JSON value.
 pub fn parse_bytes(bytes: &[u8]) -> Result<Value, JsonError> {
     let text = std::str::from_utf8(bytes)
-        .map_err(|err| JsonError::new(err.valid_up_to(), "invalid UTF-8"))?;
+        .map_err(|err| JsonError::new(JsonErrorKind::InvalidUtf8, err.valid_up_to(), "invalid UTF-8"))?;
     parse_str(text)
 }
 
@@ -117,31 +136,47 @@ pub fn parse_str(text: &str) -> Result<Value, JsonError> {
     let value = parser.parse_value(0)?;
     parser.skip_ws();
     if !parser.is_eof() {
-        return Err(JsonError::new(parser.pos, "trailing tokens after JSON value"));
+        return Err(JsonError::new(
+            JsonErrorKind::TrailingTokens,
+            parser.pos,
+            "trailing tokens after JSON value",
+        ));
     }
     Ok(value)
 }
 
 /// Parses UTF-8 bytes as newline-delimited JSON (JSONL).
 ///
-/// Empty or whitespace-only lines are skipped. Each non-empty line is parsed
-/// strictly as a single JSON value.
+/// A single trailing newline at EOF is permitted; empty or whitespace-only
+/// lines anywhere else are rejected. Each line is parsed strictly as a single
+/// JSON value.
 pub fn parse_jsonl_bytes(bytes: &[u8]) -> Result<Vec<Value>, JsonError> {
     let text = std::str::from_utf8(bytes)
-        .map_err(|err| JsonError::new(err.valid_up_to(), "invalid UTF-8"))?;
+        .map_err(|err| JsonError::new(JsonErrorKind::InvalidUtf8, err.valid_up_to(), "invalid UTF-8"))?;
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let trimmed = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
     let mut values = Vec::new();
     let mut byte_offset = 0;
-    for (line_idx, raw_line) in text.split('\n').enumerate() {
+    for (line_idx, raw_line) in trimmed.split('\n').enumerate() {
+        let line_num = line_idx + 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.bytes().all(is_ws) {
-            byte_offset += raw_line.len() + 1;
-            continue;
+            return Err(JsonError::new(
+                JsonErrorKind::Syntax,
+                byte_offset,
+                format!("line {line_num}: empty or whitespace-only JSONL line"),
+            )
+            .with_line(line_num, byte_offset));
         }
         let value = parse_str(line).map_err(|err| {
-            JsonError::new(
-                byte_offset + err.offset,
-                format!("line {}: {}", line_idx + 1, err.message),
-            )
+            let offset = byte_offset + err.offset;
+            let message = format!("line {line_num}: {}", err.message);
+            JsonError::new(err.kind, offset, message).with_line(line_num, offset)
         })?;
         values.push(value);
         byte_offset += raw_line.len() + 1;
@@ -185,10 +220,18 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self, depth: usize) -> Result<Value, JsonError> {
         if depth > MAX_DEPTH {
-            return Err(JsonError::new(self.pos, "nesting depth exceeds limit"));
+            return Err(JsonError::new(
+                JsonErrorKind::Syntax,
+                self.pos,
+                "nesting depth exceeds limit",
+            ));
         }
         let Some(b) = self.peek() else {
-            return Err(JsonError::new(self.pos, "unexpected end of input"));
+            return Err(JsonError::new(
+                JsonErrorKind::Syntax,
+                self.pos,
+                "unexpected end of input",
+            ));
         };
         match b {
             b'n' => self.parse_null(),
@@ -199,6 +242,7 @@ impl<'a> Parser<'a> {
             b'{' => self.parse_object(depth),
             b'-' | b'0'..=b'9' => self.parse_number().map(Value::Number),
             _ => Err(JsonError::new(
+                JsonErrorKind::Syntax,
                 self.pos,
                 format!("unexpected byte 0x{b:02x}"),
             )),
@@ -226,6 +270,7 @@ impl<'a> Parser<'a> {
             Ok(())
         } else {
             Err(JsonError::new(
+                JsonErrorKind::Syntax,
                 self.pos,
                 format!(
                     "expected `{}`",
@@ -252,11 +297,18 @@ impl<'a> Parser<'a> {
                 Some(b']') => return Ok(Value::Array(items)),
                 Some(other) => {
                     return Err(JsonError::new(
+                        JsonErrorKind::Syntax,
                         self.pos - 1,
                         format!("expected `,` or `]`, found byte 0x{other:02x}"),
                     ))
                 }
-                None => return Err(JsonError::new(self.pos, "unterminated array")),
+                None => {
+                    return Err(JsonError::new(
+                        JsonErrorKind::Syntax,
+                        self.pos,
+                        "unterminated array",
+                    ))
+                }
             }
         }
     }
@@ -273,7 +325,11 @@ impl<'a> Parser<'a> {
             self.skip_ws();
             let key_pos = self.pos;
             if self.peek() != Some(b'"') {
-                return Err(JsonError::new(key_pos, "expected string key in object"));
+                return Err(JsonError::new(
+                    JsonErrorKind::Syntax,
+                    key_pos,
+                    "expected string key in object",
+                ));
             }
             let key = self.parse_string()?;
             self.skip_ws();
@@ -281,16 +337,24 @@ impl<'a> Parser<'a> {
                 Some(b':') => {}
                 Some(other) => {
                     return Err(JsonError::new(
+                        JsonErrorKind::Syntax,
                         self.pos - 1,
                         format!("expected `:`, found byte 0x{other:02x}"),
                     ))
                 }
-                None => return Err(JsonError::new(self.pos, "expected `:` after object key")),
+                None => {
+                    return Err(JsonError::new(
+                        JsonErrorKind::Syntax,
+                        self.pos,
+                        "expected `:` after object key",
+                    ))
+                }
             }
             self.skip_ws();
             let value = self.parse_value(depth + 1)?;
             if map.insert(key.clone(), value).is_some() {
                 return Err(JsonError::new(
+                    JsonErrorKind::DuplicateKey,
                     key_pos,
                     format!("duplicate key `{key}` in object"),
                 ));
@@ -301,11 +365,18 @@ impl<'a> Parser<'a> {
                 Some(b'}') => return Ok(Value::Object(map)),
                 Some(other) => {
                     return Err(JsonError::new(
+                        JsonErrorKind::Syntax,
                         self.pos - 1,
                         format!("expected `,` or `}}`, found byte 0x{other:02x}"),
                     ))
                 }
-                None => return Err(JsonError::new(self.pos, "unterminated object")),
+                None => {
+                    return Err(JsonError::new(
+                        JsonErrorKind::Syntax,
+                        self.pos,
+                        "unterminated object",
+                    ))
+                }
             }
         }
     }
@@ -313,7 +384,11 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self) -> Result<String, JsonError> {
         let start_quote = self.pos;
         if self.bump() != Some(b'"') {
-            return Err(JsonError::new(start_quote, "expected `\"`"));
+            return Err(JsonError::new(
+                JsonErrorKind::Syntax,
+                start_quote,
+                "expected `\"`",
+            ));
         }
         let mut out = String::new();
         let mut chunk_start = self.pos;
@@ -321,14 +396,26 @@ impl<'a> Parser<'a> {
             match b {
                 b'"' => {
                     let slice = std::str::from_utf8(&self.bytes[chunk_start..self.pos])
-                        .map_err(|_| JsonError::new(chunk_start, "invalid UTF-8 in string"))?;
+                        .map_err(|_| {
+                            JsonError::new(
+                                JsonErrorKind::InvalidUtf8,
+                                chunk_start,
+                                "invalid UTF-8 in string",
+                            )
+                        })?;
                     out.push_str(slice);
                     self.pos += 1;
                     return Ok(out);
                 }
                 b'\\' => {
                     let slice = std::str::from_utf8(&self.bytes[chunk_start..self.pos])
-                        .map_err(|_| JsonError::new(chunk_start, "invalid UTF-8 in string"))?;
+                        .map_err(|_| {
+                            JsonError::new(
+                                JsonErrorKind::InvalidUtf8,
+                                chunk_start,
+                                "invalid UTF-8 in string",
+                            )
+                        })?;
                     out.push_str(slice);
                     self.pos += 1;
                     let ch = self.parse_escape()?;
@@ -337,6 +424,7 @@ impl<'a> Parser<'a> {
                 }
                 0x00..=0x1f => {
                     return Err(JsonError::new(
+                        JsonErrorKind::Syntax,
                         self.pos,
                         format!("unescaped control character 0x{b:02x} in string"),
                     ));
@@ -346,13 +434,21 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Err(JsonError::new(start_quote, "unterminated string"))
+        Err(JsonError::new(
+            JsonErrorKind::Syntax,
+            start_quote,
+            "unterminated string",
+        ))
     }
 
     fn parse_escape(&mut self) -> Result<char, JsonError> {
         let escape_pos = self.pos;
         let Some(b) = self.bump() else {
-            return Err(JsonError::new(escape_pos, "unterminated escape sequence"));
+            return Err(JsonError::new(
+                JsonErrorKind::Syntax,
+                escape_pos,
+                "unterminated escape sequence",
+            ));
         };
         match b {
             b'"' => Ok('"'),
@@ -371,26 +467,46 @@ impl<'a> Parser<'a> {
                         let second = self.parse_hex4()?;
                         if !(0xDC00..=0xDFFF).contains(&second) {
                             return Err(JsonError::new(
+                                JsonErrorKind::Syntax,
                                 escape_pos,
                                 "invalid low surrogate in \\u escape",
                             ));
                         }
-                        let code =
-                            0x10000 + (((u32::from(first) - 0xD800) << 10) | (u32::from(second) - 0xDC00));
+                        let code = 0x10000
+                            + (((u32::from(first) - 0xD800) << 10)
+                                | (u32::from(second) - 0xDC00));
                         char::from_u32(code).ok_or_else(|| {
-                            JsonError::new(escape_pos, "invalid Unicode scalar value")
+                            JsonError::new(
+                                JsonErrorKind::Syntax,
+                                escape_pos,
+                                "invalid Unicode scalar value",
+                            )
                         })
                     } else {
-                        Err(JsonError::new(escape_pos, "lone high surrogate in string"))
+                        Err(JsonError::new(
+                            JsonErrorKind::Syntax,
+                            escape_pos,
+                            "lone high surrogate in string",
+                        ))
                     }
                 } else if (0xDC00..=0xDFFF).contains(&first) {
-                    Err(JsonError::new(escape_pos, "lone low surrogate in string"))
+                    Err(JsonError::new(
+                        JsonErrorKind::Syntax,
+                        escape_pos,
+                        "lone low surrogate in string",
+                    ))
                 } else {
-                    char::from_u32(u32::from(first))
-                        .ok_or_else(|| JsonError::new(escape_pos, "invalid Unicode scalar value"))
+                    char::from_u32(u32::from(first)).ok_or_else(|| {
+                        JsonError::new(
+                            JsonErrorKind::Syntax,
+                            escape_pos,
+                            "invalid Unicode scalar value",
+                        )
+                    })
                 }
             }
             _ => Err(JsonError::new(
+                JsonErrorKind::Syntax,
                 escape_pos,
                 format!("invalid escape `\\{}`", b as char),
             )),
@@ -400,13 +516,27 @@ impl<'a> Parser<'a> {
     fn parse_hex4(&mut self) -> Result<u16, JsonError> {
         let start = self.pos;
         if self.pos + 4 > self.bytes.len() {
-            return Err(JsonError::new(start, "incomplete \\uXXXX escape"));
+            return Err(JsonError::new(
+                JsonErrorKind::Syntax,
+                start,
+                "incomplete \\uXXXX escape",
+            ));
         }
-        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| JsonError::new(start, "invalid UTF-8 in \\uXXXX escape"))?;
+        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).map_err(|_| {
+            JsonError::new(
+                JsonErrorKind::InvalidUtf8,
+                start,
+                "invalid UTF-8 in \\uXXXX escape",
+            )
+        })?;
         self.pos += 4;
-        u16::from_str_radix(hex, 16)
-            .map_err(|_| JsonError::new(start, format!("invalid hex `{hex}` in \\uXXXX escape")))
+        u16::from_str_radix(hex, 16).map_err(|_| {
+            JsonError::new(
+                JsonErrorKind::Syntax,
+                start,
+                format!("invalid hex `{hex}` in \\uXXXX escape"),
+            )
+        })
     }
 
     fn parse_number(&mut self) -> Result<Number, JsonError> {
@@ -418,7 +548,11 @@ impl<'a> Parser<'a> {
             Some(b'0') => {
                 self.pos += 1;
                 if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(JsonError::new(self.pos, "leading zero in number"));
+                    return Err(JsonError::new(
+                        JsonErrorKind::Syntax,
+                        self.pos,
+                        "leading zero in number",
+                    ));
                 }
             }
             Some(b'1'..=b'9') => {
@@ -427,12 +561,16 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
             }
-            _ => return Err(JsonError::new(self.pos, "invalid number")),
+            _ => return Err(JsonError::new(JsonErrorKind::Syntax, self.pos, "invalid number")),
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(JsonError::new(self.pos, "expected digit after decimal point"));
+                return Err(JsonError::new(
+                    JsonErrorKind::Syntax,
+                    self.pos,
+                    "expected digit after decimal point",
+                ));
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
@@ -444,14 +582,24 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(JsonError::new(self.pos, "expected digit in exponent"));
+                return Err(JsonError::new(
+                    JsonErrorKind::Syntax,
+                    self.pos,
+                    "expected digit in exponent",
+                ));
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
             }
         }
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| JsonError::new(start, "invalid UTF-8 in number"))?
+            .map_err(|_| {
+                JsonError::new(
+                    JsonErrorKind::InvalidUtf8,
+                    start,
+                    "invalid UTF-8 in number",
+                )
+            })?
             .to_owned();
         Ok(Number { raw })
     }
@@ -527,9 +675,19 @@ mod tests {
 
     #[test]
     fn parses_jsonl_and_reports_line_numbers() {
-        let values = parse_jsonl_bytes(b"{\"k\":1}\n\n{\"k\":2}\r\n").unwrap();
+        let values = parse_jsonl_bytes(b"{\"k\":1}\n{\"k\":2}\r\n").unwrap();
         assert_eq!(values.len(), 2);
         let err = parse_jsonl_bytes(b"{\"k\":1}\n{\"k\":1,\"k\":2}\n").unwrap_err();
         assert!(err.message.contains("line 2"), "{err}");
+        assert_eq!(err.line, Some(2));
+        assert_eq!(err.kind, super::JsonErrorKind::DuplicateKey);
+
+        let empty_line = parse_jsonl_bytes(b"{\"k\":1}\n\n{\"k\":2}\n").unwrap_err();
+        assert_eq!(empty_line.line, Some(2));
+        assert_eq!(empty_line.kind, super::JsonErrorKind::Syntax);
+
+        let multi_obj = parse_jsonl_bytes(b"{\"k\":1} {\"k\":2}\n").unwrap_err();
+        assert_eq!(multi_obj.line, Some(1));
+        assert_eq!(multi_obj.kind, super::JsonErrorKind::TrailingTokens);
     }
 }
