@@ -1,0 +1,25 @@
+{
+  "format": "hertz-eval-bundle-v1",
+  "experiment_id": "exp-resumed-complete",
+  "preregistered_ref": "preregistered.json",
+  "preregistered_sha256": "7e7c831be3a9e72c2da0a548e4b4dc475b7429e9ea9026d429e0b1c5d03b82ed",
+  "config_id": "cfg-1",
+  "env_id": "env-1",
+  "files": [
+    {
+      "path": "capabilities.json",
+      "bytes": 88,
+      "sha256": "bfd942cbef5772c4c840614c3e8b8ed8b1945dd5100a9c675bb7914d6c7fb1ab"
+    },
+    {
+      "path": "runs.jsonl",
+      "bytes": 655,
+      "sha256": "4287768bc9f123e2cd984537f48172091600f110c8984920c2c64b4f44c85e08"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 578,
+      "sha256": "939bb22566bd5569adb605b3914723c41609e3d35e676a1d172018dae8e8c297"
+    }
+  ]
+}

@@ -487,6 +487,101 @@ impl SeqGap {
     }
 }
 
+/// Expected terminal or checkpoint state from `materials/labels.json`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExpectedState {
+    Completed,
+    AwaitingApproval,
+    Suspended,
+    Aborted,
+    Failed,
+}
+
+impl ExpectedState {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "completed" => Some(Self::Completed),
+            "awaiting_approval" => Some(Self::AwaitingApproval),
+            "suspended" => Some(Self::Suspended),
+            "aborted" => Some(Self::Aborted),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed `materials/labels.json` mapping scenario or sample keys to labels.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LabelsSet {
+    pub labels: BTreeMap<String, String>,
+}
+
+impl LabelsSet {
+    pub fn from_value(value: &Value) -> Result<Self, SchemaError> {
+        let obj = req_object(value, "labels.json")?;
+        reject_unknown_fields(obj, &["labels"], "labels.json")?;
+        let mut labels = BTreeMap::new();
+        if let Some(val) = obj.get("labels") {
+            let map = req_object(val, "labels.json.labels")?;
+            for (k, v) in map {
+                let s = v.as_str().ok_or_else(|| {
+                    SchemaError::new(format!("labels.json.labels.{k} must be a string"))
+                })?;
+                labels.insert(k.clone(), s.to_owned());
+            }
+        }
+        Ok(Self { labels })
+    }
+
+    /// Returns an explicit expected state for `sample_key` if `labels.json`
+    /// specifies a recognized state for the sample (`scenario:repeat`) or scenario.
+    pub fn expected_state_for(&self, sample_key: &SampleKey) -> Option<ExpectedState> {
+        let full_key = sample_key.to_string();
+        let raw = self
+            .labels
+            .get(&full_key)
+            .or_else(|| self.labels.get(&sample_key.scenario_id))?;
+        ExpectedState::parse(raw)
+    }
+}
+
+/// Parsed `materials/policy.json` governing evidence and timing requirements.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BundlePolicy {
+    pub policy_id: Option<String>,
+    pub offline_only: bool,
+    pub require_active_duration: bool,
+    pub require_final_output: bool,
+}
+
+impl BundlePolicy {
+    pub fn from_value(value: &Value) -> Result<Self, SchemaError> {
+        let obj = req_object(value, "policy.json")?;
+        reject_unknown_fields(
+            obj,
+            &[
+                "policy_id",
+                "offline_only",
+                "require_active_duration",
+                "require_final_output",
+            ],
+            "policy.json",
+        )?;
+        let policy_id = opt_nonempty_str(obj, "policy_id", "policy.json")?;
+        let offline_only = opt_bool(obj, "offline_only", "policy.json")?.unwrap_or(false);
+        let require_active_duration =
+            opt_bool(obj, "require_active_duration", "policy.json")?.unwrap_or(false);
+        let require_final_output =
+            opt_bool(obj, "require_final_output", "policy.json")?.unwrap_or(false);
+        Ok(Self {
+            policy_id,
+            offline_only,
+            require_active_duration,
+            require_final_output,
+        })
+    }
+}
+
 /// One recorded run entry in `runs.jsonl`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunRecord {
@@ -495,7 +590,14 @@ pub struct RunRecord {
     pub task_id: String,
     pub pin_id: String,
     pub status: String,
-    pub duration_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub active_ms: Option<u64>,
+    pub approval_wait_ms: Option<u64>,
+    pub awaiting_approval: Option<bool>,
+    pub runtime_run_id: Option<String>,
+    pub predecessor_attempt_id: Option<String>,
+    pub resume_basis: Option<String>,
+    pub committed_output: Option<String>,
     pub dropped_events: u64,
     pub gaps: Vec<SeqGap>,
     pub v1_projection: Option<OptionalV1Projection>,
@@ -513,6 +615,13 @@ impl RunRecord {
                 "pin_id",
                 "status",
                 "duration_ms",
+                "active_ms",
+                "approval_wait_ms",
+                "awaiting_approval",
+                "runtime_run_id",
+                "predecessor_attempt_id",
+                "resume_basis",
+                "committed_output",
                 "dropped_events",
                 "gaps",
                 "v1_projection",
@@ -524,11 +633,37 @@ impl RunRecord {
             .ok_or_else(|| SchemaError::new(format!("{ctx} missing `sample_key`")))?;
         let attempt_id = opt_nonempty_str(obj, "attempt_id", ctx)?;
         let status = req_nonempty_str(obj, "status", ctx)?;
-        if !matches!(status.as_str(), "completed" | "pending" | "failed") {
+        if !matches!(
+            status.as_str(),
+            "completed" | "awaiting_approval" | "suspended" | "aborted" | "failed" | "pending"
+        ) {
             return Err(SchemaError::new(format!(
-                "{ctx}.status must be one of `completed`, `pending`, `failed`, got `{status}`"
+                "{ctx}.status must be one of `completed`, `awaiting_approval`, `suspended`, `aborted`, `failed`, `pending`, got `{status}`"
             )));
         }
+        let duration_ms = opt_u64(obj, "duration_ms", ctx)?;
+        let active_ms = opt_u64(obj, "active_ms", ctx)?;
+        let approval_wait_ms = opt_u64(obj, "approval_wait_ms", ctx)?;
+        let awaiting_approval = opt_bool(obj, "awaiting_approval", ctx)?;
+        let runtime_run_id = opt_nonempty_str(obj, "runtime_run_id", ctx)?;
+        let predecessor_attempt_id = opt_nonempty_str(obj, "predecessor_attempt_id", ctx)?;
+        let resume_basis = opt_nonempty_str(obj, "resume_basis", ctx)?;
+        if let Some(ref basis) = resume_basis {
+            if !matches!(
+                basis.as_str(),
+                "approval_granted"
+                    | "checkpoint"
+                    | "suspended_resume"
+                    | "retry"
+                    | "continuation"
+                    | "manual_resume"
+            ) {
+                return Err(SchemaError::new(format!(
+                    "{ctx}.resume_basis `{basis}` is not a recognized resume basis"
+                )));
+            }
+        }
+        let committed_output = opt_str(obj, "committed_output", ctx)?;
         let dropped_events = match obj.get("dropped_events") {
             None | Some(Value::Null) => 0,
             Some(_) => req_u64(obj, "dropped_events", ctx)?,
@@ -557,7 +692,14 @@ impl RunRecord {
             task_id: req_nonempty_str(obj, "task_id", ctx)?,
             pin_id: req_nonempty_str(obj, "pin_id", ctx)?,
             status,
-            duration_ms: req_u64(obj, "duration_ms", ctx)?,
+            duration_ms,
+            active_ms,
+            approval_wait_ms,
+            awaiting_approval,
+            runtime_run_id,
+            predecessor_attempt_id,
+            resume_basis,
+            committed_output,
             dropped_events,
             gaps,
             v1_projection,
@@ -706,17 +848,7 @@ pub fn validate_material_json(name: &str, value: &Value) -> Result<(), SchemaErr
             }
         }
         "labels.json" => {
-            reject_unknown_fields(obj, &["labels"], name)?;
-            if let Some(labels) = obj.get("labels") {
-                let map = req_object(labels, &format!("{name}.labels"))?;
-                for (k, v) in map {
-                    if v.as_str().is_none() {
-                        return Err(SchemaError::new(format!(
-                            "{name}.labels.{k} must be a string"
-                        )));
-                    }
-                }
-            }
+            LabelsSet::from_value(value)?;
         }
         "pins.json" => {
             reject_unknown_fields(obj, &["pins"], name)?;
@@ -740,13 +872,7 @@ pub fn validate_material_json(name: &str, value: &Value) -> Result<(), SchemaErr
             }
         }
         "policy.json" => {
-            reject_unknown_fields(obj, &["policy_id", "offline_only"], name)?;
-            if obj.contains_key("policy_id") {
-                req_nonempty_str(obj, "policy_id", name)?;
-            }
-            if obj.contains_key("offline_only") {
-                req_bool(obj, "offline_only", name)?;
-            }
+            BundlePolicy::from_value(value)?;
         }
         _ => {}
     }
@@ -841,12 +967,37 @@ fn req_u64(obj: &BTreeMap<String, Value>, key: &str, ctx: &str) -> Result<u64, S
         .ok_or_else(|| SchemaError::new(format!("{ctx}.{key} must be a non-negative integer")))
 }
 
+fn opt_u64(obj: &BTreeMap<String, Value>, key: &str, ctx: &str) -> Result<Option<u64>, SchemaError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val
+            .as_number()
+            .and_then(|n| n.as_u64())
+            .map(Some)
+            .ok_or_else(|| SchemaError::new(format!("{ctx}.{key} must be a non-negative integer"))),
+    }
+}
+
 fn req_bool(obj: &BTreeMap<String, Value>, key: &str, ctx: &str) -> Result<bool, SchemaError> {
     let val = obj
         .get(key)
         .ok_or_else(|| SchemaError::new(format!("{ctx} missing `{key}`")))?;
     val.as_bool()
         .ok_or_else(|| SchemaError::new(format!("{ctx}.{key} must be a boolean")))
+}
+
+fn opt_bool(
+    obj: &BTreeMap<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<Option<bool>, SchemaError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| SchemaError::new(format!("{ctx}.{key} must be a boolean"))),
+    }
 }
 
 fn req_array<'a>(

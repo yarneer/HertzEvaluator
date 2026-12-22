@@ -313,3 +313,56 @@ fn verify_bundle_reconciles_e1_03_fixtures() {
     );
     assert!(out.contains(r#""path":"runs.jsonl","line":2"#), "{out}");
 }
+
+#[test]
+fn verify_bundle_evaluates_e1_04_state_machine_fixtures() {
+    let states_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("fixtures")
+        .join("bundles")
+        .join("e1-04-states");
+    let cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    let run_case = |name: &str| {
+        let dir = states_root.join(name);
+        run_verify(&cwd, &dir.join("bundle"), &dir.join("materials"))
+    };
+
+    let (code, out, err) = run_case("awaiting-approval-checkpoint");
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains(r#""status":"complete""#), "{out}");
+    assert!(out.contains(r#""expected":1,"actual":1"#), "{out}");
+
+    let (code, out, err) = run_case("awaiting-approval-expects-complete");
+    assert_eq!(code, 6, "{out} {err}");
+    assert!(out.contains(r#""status":"incomplete""#), "{out}");
+    assert!(out.contains(r#""expected":1,"actual":0"#), "{out}");
+    assert!(
+        out.contains(r#""pending":[{"scenario_id":"scen-1","repeat_id":"repeat-1"}]"#),
+        "{out}"
+    );
+
+    let (code, out, err) = run_case("suspended-pending");
+    assert_eq!(code, 6, "{out} {err}");
+    assert!(out.contains(r#""status":"incomplete""#), "{out}");
+    assert!(
+        out.contains(r#""pending":[{"scenario_id":"scen-1","repeat_id":"repeat-1"}]"#),
+        "{out}"
+    );
+
+    let (code, out, err) = run_case("resumed-complete");
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains(r#""status":"complete""#), "{out}");
+    assert!(out.contains(r#""expected":1,"actual":1"#), "{out}");
+
+    let (code, out, err) = run_case("cyclic-resume");
+    assert_eq!(code, 7, "{out} {err}");
+    assert!(out.contains(r#""status":"invalid""#), "{out}");
+    assert!(out.contains(r#""field":"predecessor_attempt_id""#), "{out}");
+
+    let (code, out, err) = run_case("missing-active-duration");
+    assert_eq!(code, 6, "{out} {err}");
+    assert!(out.contains(r#""status":"incomplete""#), "{out}");
+    assert!(out.contains(r#""kind":"missing_active_duration""#), "{out}");
+    assert!(out.contains(r#""field":"active_ms""#), "{out}");
+}

@@ -1,0 +1,6 @@
+{
+  "policy_id": "e1-04-policy",
+  "offline_only": true,
+  "require_active_duration": true,
+  "require_final_output": true
+}

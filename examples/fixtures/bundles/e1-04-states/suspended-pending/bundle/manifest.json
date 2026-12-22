@@ -1,0 +1,25 @@
+{
+  "format": "hertz-eval-bundle-v1",
+  "experiment_id": "exp-suspended-pending",
+  "preregistered_ref": "preregistered.json",
+  "preregistered_sha256": "a6b85865e13af793d724d27b413ed3af3c849977aeaa67ef84bcca1552cfad99",
+  "config_id": "cfg-1",
+  "env_id": "env-1",
+  "files": [
+    {
+      "path": "capabilities.json",
+      "bytes": 88,
+      "sha256": "bfd942cbef5772c4c840614c3e8b8ed8b1945dd5100a9c675bb7914d6c7fb1ab"
+    },
+    {
+      "path": "runs.jsonl",
+      "bytes": 229,
+      "sha256": "16e1902b612c42e08cd8773ded32f5c047bb28af83cb6524eb764a095688320d"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 134,
+      "sha256": "541c2c60fddb1981232ed9fb9eaba6359e08adebdc5fa0abdf07431eb8189994"
+    }
+  ]
+}
