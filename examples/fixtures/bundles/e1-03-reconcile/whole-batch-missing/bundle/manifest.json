@@ -1,0 +1,25 @@
+{
+  "format": "hertz-eval-bundle-v1",
+  "experiment_id": "exp-e1-03-whole-batch-missing",
+  "preregistered_ref": "preregistered.json",
+  "preregistered_sha256": "a1d0d28ef5c2b378db89156780f7d82ffe95d5d5abfe3b3699377396ee43c54c",
+  "config_id": "cfg-e1-03",
+  "env_id": "env-e1-03",
+  "files": [
+    {
+      "path": "capabilities.json",
+      "bytes": 60,
+      "sha256": "e52b54507ecc16e15a5d54965136325795fb512121869851d3f0e899f6eb4294"
+    },
+    {
+      "path": "runs.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ]
+}

@@ -2,13 +2,14 @@
 
 pub mod fs;
 pub mod json;
+pub mod reconcile;
 pub mod schema;
 pub mod verify;
 
 pub use schema::{
     BundleError, BundleErrorCode, BundleManifest, BundleStatus, CapabilityDecl, CapabilityState,
-    ErrorLocator, EventKind, EventRecord, ManifestFile, OptionalV1Projection, PreregisteredSample,
-    PreregisteredSet, RunRecord, SampleKey, SchemaError, VerifyReport, EVIDENCE_DISCLAIMER,
-    FORMAT_VERSION,
+    ErrorLocator, EventKind, EventRecord, IncompleteFinding, ManifestFile, OptionalV1Projection,
+    PreregisteredSample, PreregisteredSet, RunRecord, SampleKey, SchemaError, SeqGap,
+    VerifyReport, EVIDENCE_DISCLAIMER, FORMAT_VERSION,
 };
 pub use verify::verify_bundle;

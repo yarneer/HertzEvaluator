@@ -1,0 +1,25 @@
+{
+  "format": "hertz-eval-bundle-v1",
+  "experiment_id": "exp-e1-03-interleaved-and-tool-error",
+  "preregistered_ref": "preregistered.json",
+  "preregistered_sha256": "781862a15e9613f1019ea9627de19d7d4e24badfb2efd812601a0cf03618699b",
+  "config_id": "cfg-e1-03",
+  "env_id": "env-e1-03",
+  "files": [
+    {
+      "path": "capabilities.json",
+      "bytes": 60,
+      "sha256": "e52b54507ecc16e15a5d54965136325795fb512121869851d3f0e899f6eb4294"
+    },
+    {
+      "path": "runs.jsonl",
+      "bytes": 231,
+      "sha256": "e4737511ccba8c87192253e6428e12f4d575e68735a12584f9001e1aa1c37359"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 1177,
+      "sha256": "44b731426487fcb60b9a8eeff4098af03280fe0c30e48d8dd69060efbbfcd9df"
+    }
+  ]
+}

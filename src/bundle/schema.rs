@@ -47,12 +47,16 @@ impl BundleErrorCode {
     }
 }
 
-/// Structural locator for a bundle verification error (never contains raw payloads).
+/// Structural locator for a bundle verification error or finding (never contains raw payloads).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ErrorLocator {
     pub path: String,
     pub line: Option<usize>,
     pub field: Option<String>,
+    pub sample_key: Option<SampleKey>,
+    pub attempt_id: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub seq: Option<u64>,
 }
 
 impl ErrorLocator {
@@ -61,6 +65,10 @@ impl ErrorLocator {
             path: path.into(),
             line: None,
             field: None,
+            sample_key: None,
+            attempt_id: None,
+            tool_call_id: None,
+            seq: None,
         }
     }
 
@@ -71,6 +79,26 @@ impl ErrorLocator {
 
     pub fn with_field(mut self, field: impl Into<String>) -> Self {
         self.field = Some(field.into());
+        self
+    }
+
+    pub fn with_sample_key(mut self, sample_key: SampleKey) -> Self {
+        self.sample_key = Some(sample_key);
+        self
+    }
+
+    pub fn with_attempt_id(mut self, attempt_id: impl Into<String>) -> Self {
+        self.attempt_id = Some(attempt_id.into());
+        self
+    }
+
+    pub fn with_tool_call_id(mut self, tool_call_id: impl Into<String>) -> Self {
+        self.tool_call_id = Some(tool_call_id.into());
+        self
+    }
+
+    pub fn with_seq(mut self, seq: u64) -> Self {
+        self.seq = Some(seq);
         self
     }
 }
@@ -84,7 +112,45 @@ impl fmt::Display for ErrorLocator {
         if let Some(field) = &self.field {
             write!(f, " ({field})")?;
         }
+        if let Some(sample_key) = &self.sample_key {
+            write!(f, " sample={sample_key}")?;
+        }
+        if let Some(attempt_id) = &self.attempt_id {
+            write!(f, " attempt={attempt_id}")?;
+        }
+        if let Some(tool_call_id) = &self.tool_call_id {
+            write!(f, " tool_call={tool_call_id}")?;
+        }
+        if let Some(seq) = self.seq {
+            write!(f, " seq={seq}")?;
+        }
         Ok(())
+    }
+}
+
+/// Structured finding for an `incomplete` bundle verification report.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IncompleteFinding {
+    pub kind: String,
+    pub locator: ErrorLocator,
+    pub message: String,
+}
+
+impl IncompleteFinding {
+    pub fn new(
+        kind: impl Into<String>,
+        locator: ErrorLocator,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            locator,
+            message: message.into(),
+        }
+    }
+
+    pub fn format_reason(&self) -> String {
+        format!("[{}] {}: {}", self.kind, self.locator, self.message)
     }
 }
 
@@ -92,7 +158,7 @@ impl fmt::Display for ErrorLocator {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BundleError {
     pub code: BundleErrorCode,
-    pub locator: ErrorLocator,
+    pub locator: Box<ErrorLocator>,
     pub message: String,
 }
 
@@ -100,7 +166,7 @@ impl BundleError {
     pub fn new(code: BundleErrorCode, locator: ErrorLocator, message: impl Into<String>) -> Self {
         Self {
             code,
-            locator,
+            locator: Box::new(locator),
             message: message.into(),
         }
     }
@@ -399,14 +465,39 @@ impl OptionalV1Projection {
     }
 }
 
+/// Explicit sequence gap recorded on a `RunRecord`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SeqGap {
+    pub from_seq: u64,
+    pub to_seq: u64,
+}
+
+impl SeqGap {
+    pub fn from_value(value: &Value, ctx: &str) -> Result<Self, SchemaError> {
+        let obj = req_object(value, ctx)?;
+        reject_unknown_fields(obj, &["from_seq", "to_seq"], ctx)?;
+        let from_seq = req_u64(obj, "from_seq", ctx)?;
+        let to_seq = req_u64(obj, "to_seq", ctx)?;
+        if to_seq < from_seq {
+            return Err(SchemaError::new(format!(
+                "{ctx}.to_seq ({to_seq}) must be >= from_seq ({from_seq})"
+            )));
+        }
+        Ok(Self { from_seq, to_seq })
+    }
+}
+
 /// One recorded run entry in `runs.jsonl`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunRecord {
     pub sample_key: SampleKey,
+    pub attempt_id: Option<String>,
     pub task_id: String,
     pub pin_id: String,
     pub status: String,
     pub duration_ms: u64,
+    pub dropped_events: u64,
+    pub gaps: Vec<SeqGap>,
     pub v1_projection: Option<OptionalV1Projection>,
 }
 
@@ -417,10 +508,13 @@ impl RunRecord {
             obj,
             &[
                 "sample_key",
+                "attempt_id",
                 "task_id",
                 "pin_id",
                 "status",
                 "duration_ms",
+                "dropped_events",
+                "gaps",
                 "v1_projection",
             ],
             ctx,
@@ -428,12 +522,28 @@ impl RunRecord {
         let key_val = obj
             .get("sample_key")
             .ok_or_else(|| SchemaError::new(format!("{ctx} missing `sample_key`")))?;
+        let attempt_id = opt_nonempty_str(obj, "attempt_id", ctx)?;
         let status = req_nonempty_str(obj, "status", ctx)?;
         if !matches!(status.as_str(), "completed" | "pending" | "failed") {
             return Err(SchemaError::new(format!(
                 "{ctx}.status must be one of `completed`, `pending`, `failed`, got `{status}`"
             )));
         }
+        let dropped_events = match obj.get("dropped_events") {
+            None | Some(Value::Null) => 0,
+            Some(_) => req_u64(obj, "dropped_events", ctx)?,
+        };
+        let gaps = match obj.get("gaps") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(_) => {
+                let items = req_array(obj, "gaps", ctx)?;
+                let mut out = Vec::with_capacity(items.len());
+                for (idx, item) in items.iter().enumerate() {
+                    out.push(SeqGap::from_value(item, &format!("{ctx}.gaps[{idx}]"))?);
+                }
+                out
+            }
+        };
         let v1_projection = match obj.get("v1_projection") {
             None | Some(Value::Null) => None,
             Some(val) => Some(OptionalV1Projection::from_value(
@@ -443,10 +553,13 @@ impl RunRecord {
         };
         Ok(Self {
             sample_key: SampleKey::from_value(key_val, &format!("{ctx}.sample_key"))?,
+            attempt_id,
             task_id: req_nonempty_str(obj, "task_id", ctx)?,
             pin_id: req_nonempty_str(obj, "pin_id", ctx)?,
             status,
             duration_ms: req_u64(obj, "duration_ms", ctx)?,
+            dropped_events,
+            gaps,
             v1_projection,
         })
     }
@@ -491,24 +604,50 @@ impl EventKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EventRecord {
     pub sample_key: SampleKey,
+    pub attempt_id: Option<String>,
+    pub seq: Option<u64>,
     pub event_type: EventKind,
     pub timestamp_ms: u64,
     pub tool: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub status: Option<String>,
 }
 
 impl EventRecord {
     pub fn from_value(value: &Value, ctx: &str) -> Result<Self, SchemaError> {
         let obj = req_object(value, ctx)?;
-        reject_unknown_fields(obj, &["sample_key", "event_type", "timestamp_ms", "tool"], ctx)?;
+        reject_unknown_fields(
+            obj,
+            &[
+                "sample_key",
+                "attempt_id",
+                "seq",
+                "event_type",
+                "timestamp_ms",
+                "tool",
+                "tool_call_id",
+                "status",
+            ],
+            ctx,
+        )?;
         let key_val = obj
             .get("sample_key")
             .ok_or_else(|| SchemaError::new(format!("{ctx} missing `sample_key`")))?;
+        let attempt_id = opt_nonempty_str(obj, "attempt_id", ctx)?;
+        let seq = match obj.get("seq") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(req_u64(obj, "seq", ctx)?),
+        };
         let event_str = req_nonempty_str(obj, "event_type", ctx)?;
         Ok(Self {
             sample_key: SampleKey::from_value(key_val, &format!("{ctx}.sample_key"))?,
+            attempt_id,
+            seq,
             event_type: EventKind::parse(&event_str, ctx)?,
             timestamp_ms: req_u64(obj, "timestamp_ms", ctx)?,
             tool: opt_str(obj, "tool", ctx)?,
+            tool_call_id: opt_nonempty_str(obj, "tool_call_id", ctx)?,
+            status: opt_nonempty_str(obj, "status", ctx)?,
         })
     }
 }
@@ -541,6 +680,7 @@ pub struct VerifyReport {
     pub missing: Vec<SampleKey>,
     pub pending: Vec<SampleKey>,
     pub reasons: Vec<String>,
+    pub findings: Vec<IncompleteFinding>,
     pub errors: Vec<BundleError>,
     pub disclaimer: String,
 }
@@ -668,6 +808,17 @@ fn opt_str(
             .as_str()
             .map(|s| Some(s.to_owned()))
             .ok_or_else(|| SchemaError::new(format!("{ctx}.{key} must be a string or null"))),
+    }
+}
+
+fn opt_nonempty_str(
+    obj: &BTreeMap<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<Option<String>, SchemaError> {
+    match opt_str(obj, key, ctx)? {
+        Some(s) if s.is_empty() => Err(SchemaError::new(format!("{ctx}.{key} must not be empty"))),
+        other => Ok(other),
     }
 }
 

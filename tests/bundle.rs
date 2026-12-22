@@ -248,3 +248,68 @@ fn verify_bundle_rejects_path_traversal_without_reading_outside_file() {
 
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn verify_bundle_reconciles_e1_03_fixtures() {
+    let reconcile_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("fixtures")
+        .join("bundles")
+        .join("e1-03-reconcile");
+    let cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    let run_case = |name: &str| {
+        let dir = reconcile_root.join(name);
+        run_verify(&cwd, &dir.join("bundle"), &dir.join("materials"))
+    };
+
+    let (code, out, err) = run_case("missing-one-of-two");
+    assert_eq!(code, 6, "{out} {err}");
+    assert!(out.contains(r#""status":"incomplete""#), "{out}");
+    assert!(out.contains(r#""expected":2,"actual":1"#), "{out}");
+    assert!(
+        out.contains(r#""missing":[{"scenario_id":"scen-1","repeat_id":"repeat-2"}]"#),
+        "{out}"
+    );
+
+    let (code, out, err) = run_case("whole-batch-missing");
+    assert_eq!(code, 6, "{out} {err}");
+    assert!(out.contains(r#""status":"incomplete""#), "{out}");
+    assert!(out.contains(r#""expected":2,"actual":0"#), "{out}");
+    assert!(
+        out.contains(
+            r#""missing":[{"scenario_id":"scen-1","repeat_id":"repeat-1"},{"scenario_id":"scen-1","repeat_id":"repeat-2"}]"#
+        ),
+        "{out}"
+    );
+
+    let (code, out, err) = run_case("interleaved-and-tool-error");
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains(r#""status":"complete""#), "{out}");
+    assert!(out.contains(r#""expected":1,"actual":1"#), "{out}");
+    assert!(out.contains(r#""missing":[],"pending":[]"#), "{out}");
+
+    let (code, out, err) = run_case("dropped-tail-event");
+    assert_eq!(code, 6, "{out} {err}");
+    assert!(out.contains(r#""status":"incomplete""#), "{out}");
+    assert!(out.contains(r#""kind":"dropped_events""#), "{out}");
+    assert!(out.contains(r#""kind":"missing_tool_execution_end""#), "{out}");
+    assert!(out.contains(r#""tool_call_id":"call-a""#), "{out}");
+    assert!(out.contains(r#""attempt_id":"att-1""#), "{out}");
+    assert!(out.contains(r#""kind":"missing_run_end""#), "{out}");
+
+    let (code, out, err) = run_case("sequence-conflict");
+    assert_eq!(code, 7, "{out} {err}");
+    assert!(out.contains(r#""status":"invalid""#), "{out}");
+    assert!(out.contains(r#""attempt_id":"att-1""#), "{out}");
+    assert!(out.contains(r#""seq":1"#), "{out}");
+
+    let (code, out, err) = run_case("unknown-sample");
+    assert_eq!(code, 7, "{out} {err}");
+    assert!(out.contains(r#""status":"invalid""#), "{out}");
+    assert!(
+        out.contains(r#""sample_key":{"scenario_id":"scen-1","repeat_id":"repeat-2"}"#),
+        "{out}"
+    );
+    assert!(out.contains(r#""path":"runs.jsonl","line":2"#), "{out}");
+}
