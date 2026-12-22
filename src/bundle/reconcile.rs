@@ -1,10 +1,18 @@
 //! Preregistered sample accounting, per-attempt `tool_call_id` pairing, and
 //! sequence/drop/gap reconciliation for `hertz-eval-bundle-v1`.
 
-use super::schema::{
-    BundleError, BundleErrorCode, BundleStatus, ErrorLocator, EventKind, EventRecord,
-    IncompleteFinding, PreregisteredSample, PreregisteredSet, RunRecord, SampleKey, VerifyReport,
-    EVIDENCE_DISCLAIMER, FORMAT_VERSION,
+use super::{
+    projection::verify_attempt_projection,
+    schema::{
+        BundleError, BundleErrorCode, BundlePolicy, BundleStatus, ErrorLocator, EventKind,
+        EventRecord, ExpectedState, IncompleteFinding, LabelsSet, PreregisteredSample,
+        PreregisteredSet, RunRecord, SampleKey, VerifyReport, EVIDENCE_DISCLAIMER, FORMAT_VERSION,
+    },
+    state::{
+        attempt_locator, check_policy_gaps, evaluate_attempt_verdict, requires_run_end,
+        requires_run_start, resolve_host_status, validate_resume_chains, AttemptVerdict,
+        HostStatus,
+    },
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,39 +21,48 @@ struct RunIndex {
     by_sample: BTreeMap<SampleKey, Vec<usize>>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum AttemptState {
-    Complete,
-    Pending,
-    FailedComplete,
-    Incomplete,
-}
-
 pub(crate) fn reconcile(
     preregistered: &PreregisteredSet,
+    labels: &LabelsSet,
+    policy: &BundlePolicy,
     runs: &[RunRecord],
     events: &[EventRecord],
 ) -> VerifyReport {
     let mut errors = Vec::new();
     let expected_map = index_preregistered(preregistered, &mut errors);
     let run_index = index_runs(runs, &expected_map, &mut errors);
+    if errors.is_empty() {
+        validate_resume_chains(runs, &run_index.by_attempt_id, &mut errors);
+    }
     let routed_events = route_events(events, &expected_map, runs, &run_index, &mut errors);
 
     if !errors.is_empty() {
         return invalid_report(expected_map.len(), 0, errors);
     }
 
-    let mut attempt_states = Vec::with_capacity(runs.len());
+    let mut attempt_verdicts = Vec::with_capacity(runs.len());
     let mut findings = Vec::new();
     for (idx, run) in runs.iter().enumerate() {
-        let state = reconcile_attempt(
-            idx + 1,
-            run,
+        let expected_state = labels.expected_state_for(&run.sample_key);
+        let is_single_attempt = run_index
+            .by_sample
+            .get(&run.sample_key)
+            .map_or(0, Vec::len)
+            == 1
+            && run.predecessor_attempt_id.is_none();
+        let verdict = reconcile_attempt(
+            AttemptInput {
+                line: idx + 1,
+                run,
+                expected_state,
+                is_single_attempt,
+            },
+            policy,
             &routed_events[idx],
             &mut errors,
             &mut findings,
         );
-        attempt_states.push(state);
+        attempt_verdicts.push(verdict);
     }
 
     if !errors.is_empty() {
@@ -67,11 +84,10 @@ pub(crate) fn reconcile(
         let mut has_pending = false;
         let mut has_incomplete = false;
         for &run_idx in run_indices {
-            match attempt_states[run_idx] {
-                AttemptState::Complete => has_completed = true,
-                AttemptState::Pending => has_pending = true,
-                AttemptState::Incomplete => has_incomplete = true,
-                AttemptState::FailedComplete => {}
+            match attempt_verdicts[run_idx] {
+                AttemptVerdict::Complete => has_completed = true,
+                AttemptVerdict::Pending => has_pending = true,
+                AttemptVerdict::Incomplete => has_incomplete = true,
             }
         }
 
@@ -377,24 +393,26 @@ fn route_events<'a>(
     per_run
 }
 
-fn attempt_locator(path: &str, line: Option<usize>, run: &RunRecord) -> ErrorLocator {
-    let mut loc = ErrorLocator::file(path).with_sample_key(run.sample_key.clone());
-    if let Some(l) = line {
-        loc = loc.with_line(l);
-    }
-    if let Some(aid) = &run.attempt_id {
-        loc = loc.with_attempt_id(aid.clone());
-    }
-    loc
+struct AttemptInput<'a> {
+    line: usize,
+    run: &'a RunRecord,
+    expected_state: Option<ExpectedState>,
+    is_single_attempt: bool,
 }
 
 fn reconcile_attempt(
-    run_line: usize,
-    run: &RunRecord,
+    input: AttemptInput<'_>,
+    policy: &BundlePolicy,
     attempt_events: &[(usize, &EventRecord)],
     errors: &mut Vec<BundleError>,
     findings: &mut Vec<IncompleteFinding>,
-) -> AttemptState {
+) -> AttemptVerdict {
+    let AttemptInput {
+        line: run_line,
+        run,
+        expected_state,
+        is_single_attempt,
+    } = input;
     let mut is_incomplete = false;
 
     if run.dropped_events > 0 {
@@ -421,17 +439,34 @@ fn reconcile_attempt(
     }
 
     let ordered_events = reconcile_sequence(run, attempt_events, errors, findings, &mut is_incomplete);
-    reconcile_events_and_tools(run, &ordered_events, errors, findings, &mut is_incomplete);
+    let host_status = resolve_host_status(run, &ordered_events);
+    reconcile_events_and_tools(
+        run,
+        host_status,
+        &ordered_events,
+        errors,
+        findings,
+        &mut is_incomplete,
+    );
+    check_policy_gaps(run_line, run, host_status, policy, findings, &mut is_incomplete);
+    verify_attempt_projection(
+        run_line,
+        run,
+        host_status,
+        is_single_attempt,
+        is_incomplete,
+        &ordered_events,
+        errors,
+    );
 
-    if is_incomplete {
-        AttemptState::Incomplete
-    } else if run.status == "pending" {
-        AttemptState::Pending
-    } else if run.status == "completed" {
-        AttemptState::Complete
-    } else {
-        AttemptState::FailedComplete
-    }
+    evaluate_attempt_verdict(
+        run_line,
+        run,
+        host_status,
+        expected_state,
+        is_incomplete,
+        findings,
+    )
 }
 
 fn reconcile_sequence<'a>(
@@ -509,6 +544,7 @@ fn reconcile_sequence<'a>(
 
 fn reconcile_events_and_tools(
     run: &RunRecord,
+    host_status: HostStatus,
     ordered_events: &[(usize, &EventRecord)],
     errors: &mut Vec<BundleError>,
     findings: &mut Vec<IncompleteFinding>,
@@ -664,23 +700,21 @@ fn reconcile_events_and_tools(
         ));
     }
 
-    if run.status != "pending" {
-        if run_start_count == 0 {
-            *is_incomplete = true;
-            findings.push(IncompleteFinding::new(
-                "missing_run_start",
-                attempt_locator("events.jsonl", None, run),
-                "attempt is missing run_start event",
-            ));
-        }
-        if run_end_count == 0 {
-            *is_incomplete = true;
-            findings.push(IncompleteFinding::new(
-                "missing_run_end",
-                attempt_locator("events.jsonl", None, run),
-                "attempt is missing run_end event",
-            ));
-        }
+    if requires_run_start(host_status) && run_start_count == 0 {
+        *is_incomplete = true;
+        findings.push(IncompleteFinding::new(
+            "missing_run_start",
+            attempt_locator("events.jsonl", None, run),
+            "attempt is missing run_start event",
+        ));
+    }
+    if requires_run_end(host_status) && run_end_count == 0 {
+        *is_incomplete = true;
+        findings.push(IncompleteFinding::new(
+            "missing_run_end",
+            attempt_locator("events.jsonl", None, run),
+            "attempt is missing run_end event",
+        ));
     }
 }
 
@@ -688,9 +722,17 @@ fn reconcile_events_and_tools(
 mod tests {
     use super::reconcile;
     use crate::bundle::schema::{
-        BundleStatus, EventKind, EventRecord, PreregisteredSample, PreregisteredSet, RunRecord,
-        SampleKey, SeqGap,
+        BundlePolicy, BundleStatus, EventKind, EventRecord, LabelsSet, PreregisteredSample,
+        PreregisteredSet, RunRecord, SampleKey, SeqGap,
     };
+
+    fn rec(
+        p: &PreregisteredSet,
+        runs: &[RunRecord],
+        events: &[EventRecord],
+    ) -> crate::bundle::schema::VerifyReport {
+        reconcile(p, &LabelsSet::default(), &BundlePolicy::default(), runs, events)
+    }
 
     fn key(scenario: &str, repeat: &str) -> SampleKey {
         SampleKey {
@@ -727,10 +769,18 @@ mod tests {
             task_id: task.to_owned(),
             pin_id: pin.to_owned(),
             status: status.to_owned(),
-            duration_ms: 10,
+            duration_ms: Some(10),
+            active_ms: None,
+            approval_wait_ms: None,
+            awaiting_approval: None,
+            runtime_run_id: None,
+            predecessor_attempt_id: None,
+            resume_basis: None,
+            committed_output: None,
             dropped_events: 0,
             gaps: Vec::new(),
             v1_projection: None,
+            non_projectable_reason: None,
         }
     }
 
@@ -757,7 +807,7 @@ mod tests {
     #[test]
     fn empty_preregistered_set_is_invalid() {
         let p = prereg(vec![]);
-        let report = reconcile(&p, &[], &[]);
+        let report = rec(&p, &[], &[]);
         assert_eq!(report.status, BundleStatus::Invalid);
         assert!(report
             .reasons
@@ -771,7 +821,7 @@ mod tests {
             ("s1", "r1", "t1", "p1"),
             ("s1", "r2", "t1", "p1"),
         ]);
-        let report = reconcile(&p, &[], &[]);
+        let report = rec(&p, &[], &[]);
         assert_eq!(report.status, BundleStatus::Incomplete);
         assert_eq!(report.expected, 2);
         assert_eq!(report.actual, 0);
@@ -789,7 +839,7 @@ mod tests {
             event(("s1", "r1"), Some("a1"), Some(1), EventKind::RunStart, None, None),
             event(("s1", "r1"), Some("a1"), Some(2), EventKind::RunEnd, None, None),
         ];
-        let report = reconcile(&p, &runs, &events);
+        let report = rec(&p, &runs, &events);
         assert_eq!(report.status, BundleStatus::Incomplete);
         assert_eq!(report.expected, 2);
         assert_eq!(report.actual, 1);
@@ -810,7 +860,7 @@ mod tests {
             event(("s1", "r1"), Some("a2"), Some(1), EventKind::RunStart, None, None),
             event(("s1", "r1"), Some("a2"), Some(2), EventKind::RunEnd, None, None),
         ];
-        let report = reconcile(&p, &runs, &events);
+        let report = rec(&p, &runs, &events);
         assert_eq!(report.status, BundleStatus::Complete, "{:?}", report.reasons);
         assert_eq!(report.expected, 1);
         assert_eq!(report.actual, 1);
@@ -820,7 +870,7 @@ mod tests {
     fn rejects_task_to_sample_mismatch_and_dangling_event_ref() {
         let p = prereg(vec![("s1", "r1", "t1", "p1")]);
         let bad_task_runs = vec![run("s1", "r1", Some("a1"), "t-wrong", "p1", "completed")];
-        let r1 = reconcile(&p, &bad_task_runs, &[]);
+        let r1 = rec(&p, &bad_task_runs, &[]);
         assert_eq!(r1.status, BundleStatus::Invalid);
         assert!(r1.errors.iter().any(|e| {
             e.locator.sample_key == Some(key("s1", "r1"))
@@ -837,7 +887,7 @@ mod tests {
             None,
             None,
         )];
-        let r2 = reconcile(&p, &ok_runs, &dangling_events);
+        let r2 = rec(&p, &ok_runs, &dangling_events);
         assert_eq!(r2.status, BundleStatus::Invalid);
         assert!(r2.errors.iter().any(|e| {
             e.locator.sample_key == Some(key("s1", "r1"))
@@ -859,7 +909,7 @@ mod tests {
             event(("s1", "r1"), Some("a1"), Some(6), EventKind::ToolExecutionEnd, Some(("search", "c1")), Some("ok")),
             event(("s1", "r1"), Some("a1"), Some(7), EventKind::RunEnd, None, None),
         ];
-        let report = reconcile(&p, &runs, &events);
+        let report = rec(&p, &runs, &events);
         assert_eq!(report.status, BundleStatus::Complete, "{:?}", report.reasons);
         assert_eq!(report.actual, 1);
     }
@@ -878,7 +928,7 @@ mod tests {
             event(("s1", "r1"), Some("a1"), Some(2), EventKind::ToolExecutionStart, Some(("search", "c1")), None),
             event(("s1", "r1"), Some("a1"), Some(4), EventKind::RunEnd, None, None),
         ];
-        let report = reconcile(&p, &[r], &events);
+        let report = rec(&p, &[r], &events);
         assert_eq!(report.status, BundleStatus::Incomplete);
         assert!(report.findings.iter().any(|f| {
             f.kind == "missing_tool_execution_end"
@@ -903,7 +953,7 @@ mod tests {
             event(("s1", "r1"), Some("a1"), Some(1), EventKind::ToolExecutionEnd, Some(("search", "c-orphan")), Some("ok")),
             event(("s1", "r1"), Some("a1"), Some(2), EventKind::RunEnd, None, None),
         ];
-        let report = reconcile(&p, &runs, &events);
+        let report = rec(&p, &runs, &events);
         assert_eq!(report.status, BundleStatus::Invalid);
         assert!(report.errors.iter().any(|e| e.locator.seq == Some(1)));
         assert!(report

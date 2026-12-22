@@ -1,0 +1,25 @@
+{
+  "format": "hertz-eval-bundle-v1",
+  "experiment_id": "exp-cyclic-resume",
+  "preregistered_ref": "preregistered.json",
+  "preregistered_sha256": "27c97de289a146b1fb738152aea756152c0ed839e48f3377e780d86f53ee8ae1",
+  "config_id": "cfg-1",
+  "env_id": "env-1",
+  "files": [
+    {
+      "path": "capabilities.json",
+      "bytes": 88,
+      "sha256": "bfd942cbef5772c4c840614c3e8b8ed8b1945dd5100a9c675bb7914d6c7fb1ab"
+    },
+    {
+      "path": "runs.jsonl",
+      "bytes": 654,
+      "sha256": "efa52e242b4567ce1d81f3571b69b1c88207391787e64a378af478f2450ea14e"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 423,
+      "sha256": "283edf7e53f1f8dabb0649956b54e94edc35e7039f57135bb089b5955472cfc5"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "format": "hertz-eval-bundle-v1",
+  "experiment_id": "exp-e1-05-tampered-projection-output",
+  "preregistered_ref": "preregistered.json",
+  "preregistered_sha256": "1e971bf58d7a005ec7c4283350f6e84b384af6800b88591400527040ec46c28b",
+  "config_id": "cfg-e1-05",
+  "env_id": "env-e1-05",
+  "files": [
+    {
+      "path": "capabilities.json",
+      "bytes": 88,
+      "sha256": "bfd942cbef5772c4c840614c3e8b8ed8b1945dd5100a9c675bb7914d6c7fb1ab"
+    },
+    {
+      "path": "runs.jsonl",
+      "bytes": 849,
+      "sha256": "5094238aab83fc3a7024d66d5237ccbdecdb10887320570cf11175b325e33eae"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 999,
+      "sha256": "99e40f2c96064b406c12bc4448ecf7d0d29f36fb37a4af1604428e3d758a734c"
+    }
+  ]
+}

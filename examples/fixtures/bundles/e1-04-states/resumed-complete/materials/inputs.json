@@ -1,0 +1,8 @@
+{
+  "scenarios": [
+    {
+      "scenario_id": "scen-1",
+      "prompt": "synthetic"
+    }
+  ]
+}

@@ -9,9 +9,9 @@ use super::{
     json::{parse_bytes, parse_jsonl_bytes, JsonError, JsonErrorKind, Value},
     reconcile::{invalid_report, reconcile},
     schema::{
-        validate_material_json, BundleError, BundleErrorCode, BundleManifest, CapabilityDecl,
-        ErrorLocator, EventRecord, PreregisteredSet, RunRecord, SchemaError, SchemaErrorKind,
-        VerifyReport, FORMAT_VERSION,
+        validate_material_json, BundleError, BundleErrorCode, BundleManifest, BundlePolicy,
+        CapabilityDecl, ErrorLocator, EventRecord, LabelsSet, PreregisteredSet, RunRecord,
+        SchemaError, SchemaErrorKind, VerifyReport, FORMAT_VERSION,
     },
 };
 use sha2::{Digest, Sha256};
@@ -78,13 +78,25 @@ pub fn verify_bundle(bundle_dir: &Path, materials_dir: &Path) -> VerifyReport {
         }
     };
 
+    let mut labels = LabelsSet::default();
+    let mut policy = BundlePolicy::default();
     for material in REQUIRED_MATERIALS {
         match read_json(materials_dir, Path::new(material), material) {
-            Ok(val) => {
-                if let Err(err) = validate_material_json(material, &val) {
-                    errors.push(schema_to_bundle_error(material, None, err));
+            Ok(val) => match material {
+                "labels.json" => match LabelsSet::from_value(&val) {
+                    Ok(parsed) => labels = parsed,
+                    Err(err) => errors.push(schema_to_bundle_error(material, None, err)),
+                },
+                "policy.json" => match BundlePolicy::from_value(&val) {
+                    Ok(parsed) => policy = parsed,
+                    Err(err) => errors.push(schema_to_bundle_error(material, None, err)),
+                },
+                _ => {
+                    if let Err(err) = validate_material_json(material, &val) {
+                        errors.push(schema_to_bundle_error(material, None, err));
+                    }
                 }
-            }
+            },
             Err(err) => errors.push(err),
         }
     }
@@ -109,7 +121,7 @@ pub fn verify_bundle(bundle_dir: &Path, materials_dir: &Path) -> VerifyReport {
         return invalid_report(preregistered.expected_samples.len(), 0, errors);
     }
 
-    reconcile(&preregistered, &runs, &events)
+    reconcile(&preregistered, &labels, &policy, &runs, &events)
 }
 
 fn verify_manifest_files(

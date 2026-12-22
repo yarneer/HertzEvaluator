@@ -1,0 +1,25 @@
+{
+  "format": "hertz-eval-bundle-v1",
+  "experiment_id": "exp-missing-active-duration",
+  "preregistered_ref": "preregistered.json",
+  "preregistered_sha256": "7d4c11cc377b53fa1e9ae182fd25d3460730f110317b725aaa0a6498f26473b4",
+  "config_id": "cfg-1",
+  "env_id": "env-1",
+  "files": [
+    {
+      "path": "capabilities.json",
+      "bytes": 88,
+      "sha256": "bfd942cbef5772c4c840614c3e8b8ed8b1945dd5100a9c675bb7914d6c7fb1ab"
+    },
+    {
+      "path": "runs.jsonl",
+      "bytes": 263,
+      "sha256": "d2166a644ced26858e4b5e30d7920a881068eda565480e2990e0315dd6c72d9c"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 289,
+      "sha256": "bd9df135dde973849fe4ac88fc8be7d1f30a0e063da4f739ac02b558192723ae"
+    }
+  ]
+}
