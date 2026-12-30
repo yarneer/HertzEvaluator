@@ -331,9 +331,9 @@ cargo run --example register_case         # content addressing, then a forged id
 
 ## CI
 
-`.github/workflows/ci.yml` runs `python3 tools/frozen_vectors.py --check`,
-`cargo test`, `cargo fmt --check`, and `cargo clippy --all-targets -- -D warnings`
-on pull requests into `dev`.
+`.kiln/workflows/ci.yml` runs on [Kiln](https://kiln.hertzlab.ai) for pushes and pull requests into `dev`:
+`python3 tools/frozen_vectors.py --check`, `cargo test --locked`, `cargo fmt --check`,
+and `cargo clippy --all-targets --locked -- -D warnings`.
 
 ## License
 
