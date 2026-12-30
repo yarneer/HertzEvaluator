@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash .kiln/scripts/ci-shell.sh {0}
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+
+jobs:
+  test:
+    name: Test, fmt, clippy, and frozen vectors
+    runs-on: linux/amd64
+    network: true
+    resources: { cpu: 2, memory: 2Gi }
+    timeout-minutes: 20
+    toolcache:
+      - { name: cargo-home, env: CARGO_HOME }
+      - { name: rustup-home, env: RUSTUP_HOME }
+      - { name: target-test, env: CI_TARGET_DIR }
+    steps:
+      - name: Frozen addresses
+        run: python3 tools/frozen_vectors.py --check
+      - run: cargo test --target-dir "$CI_TARGET_DIR"
+      - run: cargo fmt --check
+      - run: cargo clippy --target-dir "$CI_TARGET_DIR" --all-targets -- -D warnings
