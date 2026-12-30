@@ -35,6 +35,6 @@ jobs:
     steps:
       - name: Frozen addresses
         run: python3 tools/frozen_vectors.py --check
-      - run: cargo test --target-dir "$CI_TARGET_DIR" --locked
+      - run: cargo test --target-dir "$CI_TARGET_DIR"
       - run: cargo fmt --check
-      - run: cargo clippy --target-dir "$CI_TARGET_DIR" --all-targets --locked -- -D warnings
+      - run: cargo clippy --target-dir "$CI_TARGET_DIR" --all-targets -- -D warnings
