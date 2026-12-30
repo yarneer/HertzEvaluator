@@ -50,6 +50,11 @@ pub(crate) enum Command {
         baseline: String,
         allow_first_run: bool,
     },
+    /// Verify an offline evaluation run bundle.
+    VerifyBundle {
+        bundle: PathBuf,
+        materials: PathBuf,
+    },
 }
 
 /// Which pins to score.
@@ -127,8 +132,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         Some("list") => list(&mut args),
         Some("score") => score(&mut args),
         Some("compare") => compare(&mut args),
+        Some("verify-bundle") => verify_bundle(&mut args),
         _ => Err(Failure::Usage(format!(
-            "`{}` is not a hertz command. They are pin, approve, demote, list, score, compare",
+            "`{}` is not a hertz command. They are pin, approve, demote, list, score, compare, verify-bundle",
             shown(&subcommand)
         ))),
     }
@@ -255,6 +261,24 @@ fn compare(args: &mut Args) -> Result<Command, Failure> {
         baseline: baseline
             .ok_or_else(|| Failure::Usage("compare needs --baseline <name>".to_owned()))?,
         allow_first_run,
+    })
+}
+
+fn verify_bundle(args: &mut Args) -> Result<Command, Failure> {
+    let mut bundle = None;
+    let mut materials = None;
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--bundle") => once(&mut bundle, args.path("--bundle")?, "--bundle")?,
+            Some("--materials") => once(&mut materials, args.path("--materials")?, "--materials")?,
+            _ => return Err(unexpected("verify-bundle", &flag)),
+        }
+    }
+    Ok(Command::VerifyBundle {
+        bundle: bundle
+            .ok_or_else(|| Failure::Usage("verify-bundle needs --bundle <dir>".to_owned()))?,
+        materials: materials
+            .ok_or_else(|| Failure::Usage("verify-bundle needs --materials <dir>".to_owned()))?,
     })
 }
 

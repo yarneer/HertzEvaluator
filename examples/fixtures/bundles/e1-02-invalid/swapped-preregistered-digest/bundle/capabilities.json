@@ -1,0 +1,8 @@
+{
+  "embedding": {
+    "enabled": false
+  },
+  "decision": {
+    "enabled": false
+  }
+}

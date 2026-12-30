@@ -1,0 +1,25 @@
+{
+  "format": "hertz-eval-bundle-v1",
+  "experiment_id": "exp-e1-02-duplicate-json-key",
+  "preregistered_ref": "preregistered.json",
+  "preregistered_sha256": "db952c139192b84a1fd33d3e68a8f62e055f0818ceb97780449069d9a22fb8ac",
+  "config_id": "cfg-e1-02-synthetic",
+  "env_id": "env-e1-02-offline",
+  "files": [
+    {
+      "path": "capabilities.json",
+      "bytes": 77,
+      "sha256": "4ea9de2aac48eea671b3f5592d6b2f46a3aa4a40593ab0cd397c95f8ffaf16ad"
+    },
+    {
+      "path": "runs.jsonl",
+      "bytes": 351,
+      "sha256": "4eca58cb0d5541966947806ed8d356b2a6b9b946dd7d5292508678d2a07e8fef"
+    },
+    {
+      "path": "events.jsonl",
+      "bytes": 545,
+      "sha256": "8faafae3186a0056ce6cf8bd6554262ba2f398d40babfa12729368a7c489aa9f"
+    }
+  ]
+}

@@ -56,6 +56,12 @@ pub(crate) enum Status {
     /// Nothing failed and nothing was judged: an empty scorecard, or a scored
     /// pin that stated no requirement at all.
     NoEvidence,
+    /// A run bundle is structurally valid and all expected samples are complete.
+    BundleComplete,
+    /// A run bundle is structurally valid, but some expected samples are missing or pending.
+    BundleIncomplete,
+    /// A run bundle failed structural, format, digest, or schema validation.
+    BundleInvalid,
     /// The arguments were not a command this tool has, or named something it
     /// refuses to do.
     Usage,
@@ -77,12 +83,19 @@ impl Status {
     /// Returns the process exit code for this status.
     pub(crate) const fn code(self) -> u8 {
         match self {
-            Self::Ok | Self::Passed | Self::Improved | Self::Unchanged | Self::FirstRunAllowed => 0,
+            Self::Ok
+            | Self::Passed
+            | Self::Improved
+            | Self::Unchanged
+            | Self::FirstRunAllowed
+            | Self::BundleComplete => 0,
             Self::Regressed => 1,
             Self::Incomparable => 2,
             Self::FirstRun => 3,
             Self::CheckFailed => 4,
             Self::NoEvidence => 5,
+            Self::BundleIncomplete => 6,
+            Self::BundleInvalid => 7,
             // sysexits.h, so that a shell's own conventions for a failed
             // command cannot collide with a verdict about a run.
             Self::Usage => 64,
@@ -104,6 +117,9 @@ impl Status {
             Self::FirstRun | Self::FirstRunAllowed => "FirstRun",
             Self::CheckFailed => "CheckFailed",
             Self::NoEvidence => "NoEvidence",
+            Self::BundleComplete => "complete",
+            Self::BundleIncomplete => "incomplete",
+            Self::BundleInvalid => "invalid",
             Self::Usage => "Usage",
             Self::DataError => "DataError",
             Self::NoInput => "NoInput",
@@ -118,7 +134,7 @@ impl Status {
 /// `name` are the whole contract, and these say what the table means.
 #[cfg(test)]
 impl Status {
-    pub(crate) const ALL: [Status; 15] = [
+    pub(crate) const ALL: [Status; 18] = [
         Status::Ok,
         Status::Passed,
         Status::Improved,
@@ -129,6 +145,9 @@ impl Status {
         Status::FirstRunAllowed,
         Status::CheckFailed,
         Status::NoEvidence,
+        Status::BundleComplete,
+        Status::BundleIncomplete,
+        Status::BundleInvalid,
         Status::Usage,
         Status::DataError,
         Status::NoInput,
@@ -164,6 +183,9 @@ mod tests {
             (Status::FirstRun, 3),
             (Status::CheckFailed, 4),
             (Status::NoEvidence, 5),
+            (Status::BundleComplete, 0),
+            (Status::BundleIncomplete, 6),
+            (Status::BundleInvalid, 7),
             (Status::Usage, 64),
             (Status::DataError, 65),
             (Status::NoInput, 66),
@@ -225,10 +247,13 @@ mod tests {
                     | Status::FirstRun
                     | Status::CheckFailed
                     | Status::NoEvidence
+                    | Status::BundleComplete
+                    | Status::BundleIncomplete
+                    | Status::BundleInvalid
             );
             assert_eq!(verdict, !status.tool_failed(), "{}", status.name());
             assert!(
-                status.code() <= 5 || status.code() >= 64,
+                status.code() <= 7 || status.code() >= 64,
                 "{}",
                 status.name()
             );
